@@ -18,6 +18,7 @@
   pkg-config,
   dbus,
   pipewire,
+  sqlite,
 }:
 
 rustPlatform.buildRustPackage {
@@ -74,6 +75,12 @@ rustPlatform.buildRustPackage {
     # libpipewire-0.3.pc and libspa-0.2.pc, and buildInputs already selects
     # dev, so naming the package once is enough.
     pipewire
+    # rusqlite asks for features = ["bundled"], but nixpkgs' cargo setup hook
+    # (since nixos-26.11) exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which
+    # overrides that: libsqlite3-sys skips the vendored copy and links the
+    # system library found through pkg-config. Without this the link fails
+    # with `cannot find -lsqlite3`. Harmless on 26.05, which still bundles.
+    sqlite
   ];
 
   # Deliberately absent:
@@ -82,9 +89,6 @@ rustPlatform.buildRustPackage {
   #                  which is always the case here. `--version` therefore
   #                  prints "0.1.0 (unknown)"; the store path is the real
   #                  build identity.
-  #   * sqlite    -- rusqlite uses features = ["bundled"], so libsqlite3-sys
-  #                  compiles vendored SQLite with cc; stdenv's compiler is all
-  #                  it needs.
   #   * wayland   -- wayland-client is used without use_system_lib, so the
   #                  pure-Rust backend is in play and nothing links
   #                  libwayland-client.
