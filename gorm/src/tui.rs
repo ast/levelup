@@ -1,8 +1,8 @@
 //! The live Bluetooth picker. Same shape as heimdall's device picker (event
 //! loop, readline query keymap, fzf-style list, horizontal detail strip), over
-//! gorm's BlueZ engine. The engine streams full snapshots; the TUI merges them
-//! with cache-seeded devices and ranks presence-first — connected and in-range
-//! devices float to the top, known-but-silent ones render dimmed.
+//! gorm's BlueZ engine. The engine streams full snapshots; the TUI replaces its
+//! view wholesale and ranks presence-first — connected and in-range devices
+//! float to the top.
 //!
 //! Actions: Enter connect/disconnect, Ctrl-T trust, Alt-B block, Alt-P pair,
 //! hold Alt-U forget. Pairing passkeys/confirmations surface inline in the
@@ -53,8 +53,10 @@ struct State {
     /// status line; `prompt_input` accumulates typed passkey/PIN digits.
     prompt: Option<Prompt>,
     prompt_input: String,
-    /// `Some(started_at)` while Alt-U is held; drives the unpair meter.
-    unpair_arm: Option<Instant>,
+    /// `Some((started_at, address))` while Alt-U is held; drives the unpair
+    /// meter. The address is captured at arm time so the forget can only ever
+    /// land on the device the hold started on.
+    unpair_arm: Option<(Instant, String)>,
     unpair_last: Instant,
     /// Latched after a forget fires; blocks re-arming until the key is released,
     /// so holding past the meter can't unpair a second device.
@@ -120,14 +122,23 @@ fn run_loop(
             state.unpair_arm = None;
             state.unpair_consumed = false;
         }
+        // The hold is only valid for the device it started on: if the selection
+        // has moved (list reordered, device vanished, query edited), disarm
+        // rather than forget whatever is selected now.
+        let selected = state.selected_info();
+        if let Some((_, armed)) = &state.unpair_arm
+            && selected.as_ref().map(|s| &s.0) != Some(armed)
+        {
+            state.unpair_arm = None;
+        }
         // Fire once Alt-U has been held long enough; latch so holding on can't
         // forget a second device.
-        if let Some(start) = state.unpair_arm
-            && now.duration_since(start) >= UNPAIR_HOLD
+        if let Some((start, _)) = &state.unpair_arm
+            && now.duration_since(*start) >= UNPAIR_HOLD
         {
             state.unpair_arm = None;
             state.unpair_consumed = true;
-            if let Some((addr, name, _, _, _)) = state.selected_info() {
+            if let Some((addr, name, _, _, _)) = selected {
                 state.dispatch(Cmd::Unpair(addr), format!("forgetting {name}…"));
             }
         }
@@ -393,8 +404,8 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
         }
         // Hold Alt-U → unpair/forget. Arms on press; the loop fires once it's
         // held long enough. A single tap does nothing — forgetting a bond is
-        // destructive, so it needs a sustained gesture (no modal yes/no dialog;
-        // same feel as valkyrie's force-kill). `unpair_consumed` blocks re-arm
+        // destructive, so it needs a sustained gesture (no modal yes/no
+        // dialog). `unpair_consumed` blocks re-arm
         // after a fire until release. Without the Kitty protocol, auto-repeats
         // re-confirm the hold (with the timeout heuristic doing release).
         KeyCode::Char('u') if alt => {
@@ -404,7 +415,7 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
                     || (!kbd_enhanced
                         && now.duration_since(state.unpair_last) > UNPAIR_RELEASE_GAP);
                 if rearm {
-                    state.unpair_arm = Some(now);
+                    state.unpair_arm = state.selected_info().map(|s| (now, s.0));
                 }
             }
             state.unpair_last = now;
@@ -539,7 +550,7 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
             spans.push(Span::styled(format!("{prefix}{}", p.message), warn));
         }
         Line::from(spans)
-    } else if let Some(start) = state.unpair_arm {
+    } else if let Some((start, _)) = &state.unpair_arm {
         let name = state
             .selected()
             .and_then(|d| d.name.clone())

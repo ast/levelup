@@ -67,9 +67,13 @@ pub fn delete_word(query: &mut String, cursor: &mut usize) -> bool {
         return false;
     }
     let trimmed = query[..*cursor].trim_end();
+    // Step past the whitespace char by its own width: it may be multi-byte
+    // (NBSP, U+3000), and `i + 1` would land inside it.
     let start = trimmed
-        .rfind(char::is_whitespace)
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     if start == *cursor {
         return false;
@@ -93,6 +97,12 @@ mod tests {
         let (mut q, mut c) = ("foo bar ".to_string(), "foo bar ".len());
         assert!(delete_word(&mut q, &mut c));
         assert_eq!(q, "foo ");
+
+        // Multi-byte whitespace (U+3000) before the word must not split a char.
+        let (mut q, mut c) = ("a\u{3000}b".to_string(), "a\u{3000}b".len());
+        assert!(delete_word(&mut q, &mut c));
+        assert_eq!(q, "a\u{3000}");
+        assert_eq!(c, q.len());
     }
 
     #[test]

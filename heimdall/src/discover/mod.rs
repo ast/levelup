@@ -1,6 +1,6 @@
-//! Discovery. For now a one-shot rootless scan fusing three concurrent sources
-//! (ARP sweep + mDNS + SSDP); the live background engine wraps these on periodic
-//! loops in a later build step.
+//! Discovery: three rootless sources (ARP sweep + mDNS + SSDP). `scan_once`
+//! fuses them into a one-shot result for `heimdall scan`; `engine` runs the same
+//! sources on periodic loops for the live picker.
 
 pub mod arp;
 pub mod engine;

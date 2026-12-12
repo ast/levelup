@@ -56,7 +56,9 @@ pub fn spawn() -> Engine {
             };
             rt.block_on(async move {
                 if let Err(e) = run(&fact_tx, cmd_rx).await {
-                    let _ = fact_tx.send(Fact::Error(e.to_string()));
+                    // `{e:#}` keeps the cause chain (the BlueZ error), not just the
+                    // outer context.
+                    let _ = fact_tx.send(Fact::Error(format!("{e:#}")));
                 }
             });
         })

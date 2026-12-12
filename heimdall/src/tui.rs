@@ -1,4 +1,4 @@
-//! The live device picker. Ported from valkyrie's `/dev/tty` picker (event
+//! The live device picker: a `/dev/tty` picker (event
 //! loop, readline query keymap, fzf-style list, horizontal detail strip). What's
 //! new: it drains the discovery engine's channel each tick and merges devices by
 //! IP, so the list fills in live; each device shows its last-seen age and **dims
@@ -153,9 +153,14 @@ impl State {
         });
         e.last_seen = now;
         if let Some(m) = seen.mac {
+            // A different MAC on the same IP is a different device (DHCP lease
+            // reuse): don't let it inherit the old hostname/services/ports.
+            if e.device.mac.as_ref().is_some_and(|old| *old != m) {
+                e.device = Device::new(seen.ip);
+            }
             e.device.mac = Some(m);
-        }
-        if let Some(v) = seen.vendor {
+            e.device.vendor = seen.vendor;
+        } else if let Some(v) = seen.vendor {
             e.device.vendor = Some(v);
         }
         if let Some(h) = seen.hostname
@@ -383,6 +388,10 @@ fn render_scroll_cues(
     let body = list.height.saturating_sub(1) as usize;
 
     let put = |f: &mut ratatui::Frame<'_>, y: u16, s: String| {
+        // On a very short terminal the cue row can fall outside the frame.
+        if y >= f.area().bottom() {
+            return;
+        }
         let w = s.chars().count() as u16;
         let x = list.x + list.width.saturating_sub(w);
         f.buffer_mut().set_string(x, y, s, dim);

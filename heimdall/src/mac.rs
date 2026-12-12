@@ -54,7 +54,11 @@ mod tests {
     #[test]
     fn locally_administered() {
         // Second hex digit 2/6/a/e => U/L set, I/G clear.
-        for m in ["a2:00:00:00:00:01", "de:ad:be:ef:00:01", "06:11:22:33:44:55"] {
+        for m in [
+            "a2:00:00:00:00:01",
+            "de:ad:be:ef:00:01",
+            "06:11:22:33:44:55",
+        ] {
             assert_eq!(classify(m), Some(Kind::Local), "{m}");
         }
     }

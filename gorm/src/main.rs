@@ -13,6 +13,7 @@ mod tui;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use levelup_core::completions::Shell as CompletionShell;
+use levelup_core::sanitize_display;
 
 /// `"<pkgver> (<git-commit>)"` — the git commit is embedded by `build.rs`.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_COMMIT"), ")");
@@ -87,10 +88,11 @@ fn run_scan() -> Result<()> {
             d.battery
                 .map(|b| format!("{b}%"))
                 .unwrap_or_else(|| "-".into()),
-            d.icon.as_deref().unwrap_or("-"),
-            d.vendor.as_deref().unwrap_or("-"),
+            sanitize_display(d.icon.as_deref().unwrap_or("-")),
+            sanitize_display(d.vendor.as_deref().unwrap_or("-")),
             if profiles.is_empty() { "-" } else { &profiles },
-            d.name.as_deref().unwrap_or("(unknown)"),
+            // Device-supplied: must not be able to drive the terminal.
+            sanitize_display(d.name.as_deref().unwrap_or("(unknown)")),
         );
     }
     eprintln!("{} device(s) known", devices.len());

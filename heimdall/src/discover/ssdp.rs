@@ -1,5 +1,5 @@
 //! SSDP / UPnP discovery (rootless, UDP multicast 1900) — finds routers, smart
-//! TVs, media servers and the like that advertise UPnP. Rolled in-tree (hugin's
+//! TVs, media servers and the like that advertise UPnP. Rolled in-tree (the
 //! keep-protocol-in-tree ethos): send an `M-SEARCH`, parse the HTTP-over-UDP
 //! responses for the device type.
 
