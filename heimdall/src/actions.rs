@@ -1,9 +1,8 @@
-//! Acting on a selected device: copy to clipboard, open in a browser, and an
-//! on-demand TCP port scan. (ssh suspends the TUI and is driven from the run
+//! Acting on a selected device: open in a browser, and an on-demand TCP port
+//! scan. (ssh suspends the TUI and is driven from the run
 //! loop, which owns the terminal.) Everything here is rootless and only fires
 //! on an explicit keypress.
 
-use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -17,37 +16,6 @@ const COMMON_PORTS: &[u16] = &[
     3389, 5000, 5432, 5900, 6379, 8000, 8080, 8081, 8443, 8883, 9000, 9090, 32400,
 ];
 const PORT_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Copy `text` to the Wayland clipboard (`wl-copy`), falling back to `xclip`.
-/// Returns whether a helper actually accepted it: a helper that is installed
-/// but fails (`wl-copy` under X11, say) falls through to the next one rather
-/// than being reported as a successful copy.
-pub fn copy(text: &str) -> bool {
-    for (cmd, args) in [
-        ("wl-copy", &[][..]),
-        ("xclip", &["-selection", "clipboard"][..]),
-    ] {
-        // Null stdout/stderr: a helper's complaint must not paint over the TUI.
-        let Ok(mut child) = Command::new(cmd)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let wrote = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-        let exited_ok = child.wait().is_ok_and(|status| status.success());
-        if wrote && exited_ok {
-            return true;
-        }
-    }
-    false
-}
 
 /// Open a URL in the default browser, detached.
 pub fn open_url(url: &str) {

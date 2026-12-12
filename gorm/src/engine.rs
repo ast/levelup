@@ -403,7 +403,7 @@ fn build_agent(ctx: AgentCtx) -> bluer::agent::Agent {
                 let ctx = ctx.clone();
                 Box::pin(async move {
                     let msg = format!(
-                        "pair {}? passkey {:06} — Enter confirm · Esc reject",
+                        "pair {}? passkey {:06} — RET confirm · C-g reject",
                         req.device, req.passkey
                     );
                     match prompt(&ctx, req.device, PromptKind::Confirm, msg).await {
@@ -419,7 +419,7 @@ fn build_agent(ctx: AgentCtx) -> bluer::agent::Agent {
             move |req: RequestPasskey| {
                 let ctx = ctx.clone();
                 Box::pin(async move {
-                    let msg = format!("pair {} — type passkey · Enter · Esc reject", req.device);
+                    let msg = format!("pair {} — type passkey · RET · C-g reject", req.device);
                     match prompt(&ctx, req.device, PromptKind::Passkey, msg).await {
                         Some(s) => s.trim().parse::<u32>().map_err(|_| ReqError::Rejected),
                         None => Err(ReqError::Rejected),
@@ -433,7 +433,7 @@ fn build_agent(ctx: AgentCtx) -> bluer::agent::Agent {
             move |req: RequestPinCode| {
                 let ctx = ctx.clone();
                 Box::pin(async move {
-                    let msg = format!("pair {} — type PIN · Enter · Esc reject", req.device);
+                    let msg = format!("pair {} — type PIN · RET · C-g reject", req.device);
                     match prompt(&ctx, req.device, PromptKind::Pin, msg).await {
                         Some(s) => Ok(s),
                         None => Err(ReqError::Rejected),

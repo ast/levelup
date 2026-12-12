@@ -7,7 +7,7 @@ A small Rust workspace of two device pickers for a Linux desktop, named from Nor
 - *heimdall* — a rootless LAN device finder. Who's on your network right now, via ARP-sweep + mDNS + SSDP + OUI, all in user space (no root).
 - *gorm* — a rootless Bluetooth device manager. Connect, pair, trust, block and forget devices over BlueZ from one live picker.
 
-Both share one design language: a modeless fuzzy search over a single content space (type to narrow everything at once), a live table with a detail strip for the selected device, matched characters in the match colour, and a readline/Emacs editing keymap. Built in the spirit of Jef Raskin's *Humane Interface* and Don Norman's *Design of Everyday Things*.
+Both share one design language: a modeless fuzzy search over a single content space (type to narrow everything at once), a live table with a detail strip for the selected device, matched characters in the match colour, and one Emacs keymap (see [[*Keys][Keys]]). Built in the spirit of Jef Raskin's *Humane Interface* and Don Norman's *Design of Everyday Things*.
 
 * Requirements
 
@@ -49,14 +49,15 @@ heimdall init     # print a shell alias snippet (`ht`)
 heimdall completions [SHELL]   # completion script (alias `comp`; SHELL defaults to $SHELL)
 #+end_src
 
-The picker is *presence-first* — it shows who's reachable *right now*. Devices fill in live (names resolve asynchronously via mDNS/SSDP), each shows its last-seen age and *dims when it goes quiet*, dropping after a timeout. Type to fuzzy-filter across IP / MAC / vendor / hostname / service. A horizontal detail strip shows the selected device (*Ctrl-V* toggles it).
+The picker is *presence-first* — it shows who's reachable *right now*. Devices fill in live (names resolve asynchronously via mDNS/SSDP), each shows its last-seen age and *dims when it goes quiet*, dropping after a timeout. Type to fuzzy-filter across IP / MAC / vendor / hostname / service. A horizontal detail strip shows the selected device.
 
 Actions on the selected device:
 
-- *Enter* → open =http://IP= in your browser (=xdg-open=).
-- *Ctrl-S* → ssh to it (suspends the picker, runs ssh, returns).
-- *Ctrl-Y* → copy the IP to the clipboard (=wl-copy= / =xclip=).
-- *Tab* → on-demand TCP port scan.
+- =RET= → open =http://IP= in your browser (=xdg-open=).
+- =M-w= → copy the IP to the clipboard.
+- =C-M-s= → ssh to it (suspends the picker, runs ssh, returns).
+- =C-M-p= → on-demand TCP port scan.
+- =C-M-d= → show / hide the detail strip.
 
 Nothing is persisted: every launch rediscovers the network from scratch.
 
@@ -81,14 +82,49 @@ Connected and in-range devices float to the top; known-but-silent ones render di
 
 Actions on the selected device:
 
-- *Enter* → connect / disconnect.
-- *Alt-P* → pair.
-- *Ctrl-T* → toggle trust.
-- *Alt-B* → toggle block.
-- *hold Alt-U* → forget (unpair). The hold is the confirmation.
-- *Ctrl-V* → toggle the detail strip.
+- =RET= → connect / disconnect.
+- =M-w= → copy the device address to the clipboard.
+- =C-M-p= → pair.
+- =C-M-t= → toggle trust.
+- =C-M-b= → toggle block.
+- hold =C-M-u= → forget (unpair). The hold is the confirmation.
+- =C-M-d= → show / hide the detail strip.
 
-Pairing passkeys and confirmations appear inline in the status line and are answered with Enter / Esc. gorm only answers pairing requests for a device you are connecting or pairing from the picker; a request from any other device is rejected and noted in the status line — select that device and press Alt-P to pair it deliberately.
+Pairing passkeys and confirmations appear inline in the status line and are answered with =RET= / =C-g=. gorm only answers pairing requests for a device you are connecting or pairing from the picker; a request from any other device is rejected and noted in the status line — select that device and press Alt-P to pair it deliberately.
+
+* Keys
+
+Both pickers share one keymap, in Emacs notation (=C-= Ctrl, =M-= Alt/Meta, =C-M-= both).
+
+Every plain =C-= and =M-= key means what it means in Emacs. Actions on the selected device are =RET=, =M-w= and =C-M-<letter>= chords, so they never take an editing key.
+
+| Editing the query                      |                                  |
+|----------------------------------------+----------------------------------|
+| =C-b= / =C-f=, Left / Right            | char back / forward              |
+| =M-b= / =M-f=, =C-Left= / =C-Right=    | word back / forward              |
+| =C-a= / =C-e=, Home / End              | start / end of line              |
+| =C-d=, Delete                          | delete char forward              |
+| Backspace, =C-h=                       | delete char back                 |
+| =M-d=                                  | kill word forward                |
+| =M-Backspace=                          | kill word back                   |
+| =C-w=                                  | kill back to whitespace          |
+| =C-k= / =C-u=                          | kill to end / start of line      |
+| =C-y=                                  | yank                             |
+
+| Moving in the list                     |                                  |
+|----------------------------------------+----------------------------------|
+| =C-p= / =C-n=, Up / Down, =C-r= / =C-s= | previous / next row             |
+| =M-v= / =C-v=, PageUp / PageDown       | page up / down                   |
+| =M-<= / =M->=                          | first / last row                 |
+
+| Everywhere                             |                                  |
+|----------------------------------------+----------------------------------|
+| =M-w=                                  | copy the selected device's IP / address |
+| =C-g=, =Esc=, =C-c=                    | quit (=C-d= too, on an empty query) |
+
+Copy and paste use the system clipboard (=wl-copy= / =wl-paste=, falling back to =xclip=), as in graphical Emacs: =M-w= and the kill commands put text on it, and =C-y= yanks whatever is on it — including text copied in another program. So =M-w= on a device followed by =C-y= drops its address into the query.
+
+Two keys follow the shell's Emacs mode rather than Emacs proper: =C-h= deletes backwards (many terminals send it for Backspace) and =C-u= kills to the start of the line.
 
 * Config
 

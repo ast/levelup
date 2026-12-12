@@ -1,5 +1,5 @@
 //! The live device picker: a `/dev/tty` picker (event
-//! loop, readline query keymap, fzf-style list, horizontal detail strip). What's
+//! loop, shared Emacs query keymap, fzf-style list, horizontal detail strip). What's
 //! new: it drains the discovery engine's channel each tick and merges devices by
 //! IP, so the list fills in live; each device shows its last-seen age and **dims
 //! when it goes quiet, dropping after a timeout** — the view is who's up *now*.
@@ -14,7 +14,8 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use levelup_core::sanitize_display;
 use levelup_tui::highlight::highlight_cell;
-use levelup_tui::{editing, terminal};
+use levelup_tui::query::{self, Motion, QueryLine};
+use levelup_tui::terminal;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout as LayoutWidget, Rect};
@@ -44,8 +45,7 @@ struct Row {
 }
 
 struct State {
-    query: String,
-    cursor: usize,
+    query: QueryLine,
     engine: Engine,
     devices: BTreeMap<Ipv4Addr, Entry>,
     results: Vec<Row>,
@@ -58,7 +58,7 @@ struct State {
     scanning: HashSet<Ipv4Addr>,
     /// Transient action feedback (message + when set).
     status: Option<(String, Instant)>,
-    /// Detail strip visible? Toggled with Ctrl-V; seeded from `cfg.preview`.
+    /// Detail strip visible? Toggled with C-M-d; seeded from `cfg.preview`.
     show_detail: bool,
     /// `cfg.limit`: the most rows `results` will hold.
     limit: usize,
@@ -77,6 +77,8 @@ enum Step {
 
 /// How long an action message lingers.
 const STATUS_LINGER: Duration = Duration::from_secs(4);
+/// Rows moved by a page motion (`C-v` / `M-v`).
+const PAGE: usize = 10;
 
 pub fn run() -> Result<()> {
     let (cfg, config_problem) = config::load();
@@ -97,8 +99,7 @@ fn run_loop(
 ) -> Result<()> {
     let (ports_tx, ports_rx) = mpsc::channel();
     let mut state = State {
-        query: String::new(),
-        cursor: 0,
+        query: QueryLine::new(),
         engine,
         devices: BTreeMap::new(),
         results: Vec::new(),
@@ -223,15 +224,9 @@ impl State {
             .and_then(|i| self.results.get(i))
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        if self.results.is_empty() {
-            self.table_state.select(None);
-            return;
-        }
-        let len = self.results.len() as isize;
-        let cur = self.table_state.selected().unwrap_or(0) as isize;
-        self.table_state
-            .select(Some((cur + delta).clamp(0, len - 1) as usize));
+    fn move_selection(&mut self, motion: Motion) {
+        let next = motion.apply(self.table_state.selected(), self.results.len(), PAGE);
+        self.table_state.select(next);
     }
 
     fn set_status(&mut self, msg: String) {
@@ -242,7 +237,7 @@ impl State {
     /// same IP across the live churn.
     fn refresh(&mut self) {
         let keep = self.selected_ip();
-        let q = self.query.trim();
+        let q = self.query.text().trim();
         let mut rows: Vec<Row> = if q.is_empty() {
             self.devices
                 .values()
@@ -287,34 +282,44 @@ impl State {
     }
 }
 
+/// Key bindings. Editing and navigation are the shared Emacs set (see
+/// `levelup_tui::query`); what's here is heimdall's own:
+///
+/// | Key | Action |
+/// |---|---|
+/// | `RET` | open `http://IP` in the browser |
+/// | `M-w` | copy the IP (then `C-y` yanks it into the query) |
+/// | `C-M-s` | ssh to the device |
+/// | `C-M-p` | scan its common TCP ports |
+/// | `C-M-d` | show/hide the detail strip |
+/// | `C-g`, `Esc`, `C-c`, `C-d` on an empty query | quit |
+///
+/// Device actions are Ctrl+Alt chords so that every plain `C-` and `M-` key
+/// keeps its Emacs meaning in the query.
 fn handle_key(key: KeyEvent, state: &mut State) -> Step {
     // Any key may edit the query or act on the data: recompute the view.
     state.dirty = true;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let (c_only, m_only, c_m) = (ctrl && !alt, alt && !ctrl, ctrl && alt);
     match key.code {
         // ---- quit -------------------------------------------------------
         KeyCode::Esc => return Step::Quit,
-        KeyCode::Char('c') | KeyCode::Char('g') if ctrl => return Step::Quit,
-        KeyCode::Char('d') if ctrl && state.query.is_empty() => return Step::Quit,
+        KeyCode::Char('g' | 'c') if c_only => return Step::Quit,
+        KeyCode::Char('d') if c_only && state.query.is_empty() => return Step::Quit,
 
-        // ---- actions (non-letter, so they don't collide with the query) -
-        // Enter → open the device's web UI; the common "go look at it".
+        // ---- actions ----------------------------------------------------
+        // RET → open the device's web UI; the common "go look at it".
         KeyCode::Enter => {
             if let Some(ip) = state.selected_ip() {
                 actions::open_url(&format!("http://{ip}"));
                 state.set_status(format!("opening http://{ip}"));
             }
         }
-        // Ctrl-S → ssh (the loop suspends the terminal to run it).
-        KeyCode::Char('s') if ctrl => {
+        // M-w → copy the IP (Emacs' kill-ring-save).
+        KeyCode::Char('w') if m_only => {
             if let Some(ip) = state.selected_ip() {
-                return Step::Ssh(ip);
-            }
-        }
-        // Ctrl-Y → yank the IP to the clipboard.
-        KeyCode::Char('y') if ctrl => {
-            if let Some(ip) = state.selected_ip() {
-                let msg = if actions::copy(&ip.to_string()) {
+                let msg = if state.query.copy(&ip.to_string()) {
                     format!("copied {ip}")
                 } else {
                     "no clipboard helper (wl-copy/xclip)".to_string()
@@ -322,8 +327,14 @@ fn handle_key(key: KeyEvent, state: &mut State) -> Step {
                 state.set_status(msg);
             }
         }
-        // Tab → on-demand TCP port scan of the selected device.
-        KeyCode::Tab => {
+        // C-M-s → ssh (the loop suspends the terminal to run it).
+        KeyCode::Char('s') if c_m => {
+            if let Some(ip) = state.selected_ip() {
+                return Step::Ssh(ip);
+            }
+        }
+        // C-M-p → on-demand TCP port scan of the selected device.
+        KeyCode::Char('p') if c_m => {
             if let Some(ip) = state.selected_ip() {
                 if !state.scanning.insert(ip) {
                     state.set_status(format!("already scanning {ip}…"));
@@ -335,55 +346,19 @@ fn handle_key(key: KeyEvent, state: &mut State) -> Step {
                 }
             }
         }
-        // Ctrl-V → show/hide the detail strip.
-        KeyCode::Char('v') if ctrl => state.show_detail = !state.show_detail,
+        // C-M-d → show/hide the detail strip.
+        KeyCode::Char('d') if c_m => state.show_detail = !state.show_detail,
 
-        // ---- list navigation -------------------------------------------
-        KeyCode::Up => state.move_selection(-1),
-        KeyCode::Down => state.move_selection(1),
-        KeyCode::Char('p') if ctrl => state.move_selection(-1),
-        KeyCode::Char('n') if ctrl => state.move_selection(1),
-        KeyCode::PageUp => state.move_selection(-10),
-        KeyCode::PageDown => state.move_selection(10),
-
-        // ---- query editing (readline subset) ---------------------------
-        KeyCode::Left => state.cursor = prev_off(&state.query, state.cursor),
-        KeyCode::Right => state.cursor = next_off(&state.query, state.cursor),
-        KeyCode::Char('b') if ctrl => state.cursor = prev_off(&state.query, state.cursor),
-        KeyCode::Char('f') if ctrl => state.cursor = next_off(&state.query, state.cursor),
-        KeyCode::Char('a') if ctrl => state.cursor = 0,
-        KeyCode::Char('e') if ctrl => state.cursor = state.query.len(),
-        KeyCode::Home => state.cursor = 0,
-        KeyCode::End => state.cursor = state.query.len(),
-        KeyCode::Backspace => delete_back(state),
-        KeyCode::Char('h') if ctrl => delete_back(state),
-        KeyCode::Char('u') if ctrl => {
-            state.query.clear();
-            state.cursor = 0;
+        // ---- everything else: shared navigation, then the query ---------
+        _ => {
+            if let Some(motion) = query::list_motion(key) {
+                state.move_selection(motion);
+            } else {
+                state.query.handle_key(key);
+            }
         }
-        KeyCode::Char('w') if ctrl => delete_word(state),
-
-        // ---- typed char → query ----------------------------------------
-        KeyCode::Char(c) if !ctrl => {
-            state.query.insert(state.cursor, c);
-            state.cursor += c.len_utf8();
-        }
-        _ => {}
     }
     Step::Continue
-}
-
-fn prev_off(s: &str, pos: usize) -> usize {
-    editing::prev_offset(s, pos)
-}
-fn next_off(s: &str, pos: usize) -> usize {
-    editing::next_offset(s, pos)
-}
-fn delete_back(state: &mut State) {
-    editing::delete_back(&mut state.query, &mut state.cursor);
-}
-fn delete_word(state: &mut State) {
-    editing::delete_word(&mut state.query, &mut state.cursor);
 }
 
 // ---- rendering ------------------------------------------------------------
@@ -473,11 +448,11 @@ fn render_prompt(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
                 .fg(cfg.colors.prompt_fg.to_ratatui())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(state.query.clone()),
+        Span::raw(state.query.text().to_string()),
     ]);
     f.render_widget(Paragraph::new(line), area);
     if area.width > 0 {
-        let chars_before = state.query[..state.cursor].chars().count() as u16;
+        let chars_before = state.query.cursor_chars() as u16;
         let cursor_x = (area.x + 2).saturating_add(chars_before);
         let max_x = area.x.saturating_add(area.width).saturating_sub(1);
         f.set_cursor_position((cursor_x.min(max_x), area.y));
@@ -493,7 +468,7 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
         )),
         _ => Line::from(Span::styled(
             format!(
-                " {n} online · {cidrs} · Enter open · ^S ssh · ^Y copy · Tab port-scan · ^V detail · Esc",
+                " {n} online · {cidrs} · RET open · M-w copy · C-M-s ssh · C-M-p ports · C-M-d detail · C-g quit",
                 n = state.results.len(),
                 cidrs = state.cidrs,
             ),
@@ -515,7 +490,7 @@ fn render_list(f: &mut ratatui::Frame<'_>, state: &mut State, cfg: &Config, area
         .fg(cfg.colors.match_fg.to_ratatui())
         .add_modifier(Modifier::BOLD);
 
-    let q = state.query.trim();
+    let q = state.query.text().trim();
     let pattern = (!q.is_empty()).then(|| levelup_core::fuzzy::pattern(q));
     let mut matcher = levelup_core::fuzzy::matcher();
 
