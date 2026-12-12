@@ -30,6 +30,10 @@ use crate::engine::{self, Engine};
 
 const TICK: Duration = Duration::from_millis(50);
 const STATUS_LINGER: Duration = Duration::from_secs(4);
+/// A freshly-shown pairing prompt ignores *accepting* keys for this long, so an
+/// Enter already on its way (a double-tap on connect, a `y` being typed into
+/// the query) can't confirm a passkey nobody has read. Esc rejects at once.
+const PROMPT_GRACE: Duration = Duration::from_millis(600);
 /// How long Alt-U must be held before unpair (forget) fires.
 const UNPAIR_HOLD: Duration = Duration::from_millis(650);
 /// Fallback only (terminals without key-release events): if no Alt-U repeat
@@ -53,6 +57,8 @@ struct State {
     /// status line; `prompt_input` accumulates typed passkey/PIN digits.
     prompt: Option<Prompt>,
     prompt_input: String,
+    /// When the pending prompt appeared (see [`PROMPT_GRACE`]).
+    prompt_at: Instant,
     /// `Some((started_at, address))` while Alt-U is held; drives the unpair
     /// meter. The address is captured at arm time so the forget can only ever
     /// land on the device the hold started on.
@@ -95,6 +101,7 @@ fn run_loop(
         status: None,
         prompt: None,
         prompt_input: String::new(),
+        prompt_at: Instant::now(),
         unpair_arm: None,
         unpair_last: Instant::now(),
         unpair_consumed: false,
@@ -157,16 +164,12 @@ impl State {
                 verb,
                 error,
             } => {
-                // If this resolves the device we're prompting to pair (e.g. it
-                // failed/timed out without an answer), dismiss the now-dead
-                // prompt — but leave an unrelated device's prompt alone.
-                if self.prompt.as_ref().is_some_and(|p| p.address == address) {
-                    self.clear_prompt();
-                }
+                // A prompt is dismissed by its own `PromptClosed`, not here: an
+                // unrelated action finishing for the same device must not hide
+                // a live prompt.
                 let name = self
-                    .results
-                    .iter()
-                    .find(|d| d.address == address)
+                    .bluez
+                    .get(&address)
                     .and_then(|d| d.name.clone())
                     .unwrap_or(address);
                 match error {
@@ -182,6 +185,15 @@ impl State {
                 } else {
                     self.prompt_input.clear();
                     self.prompt = Some(p);
+                    self.prompt_at = Instant::now();
+                }
+            }
+            // BlueZ cancelled the request (or it timed out): take the prompt
+            // down so it can't sit there swallowing keys for a dead request.
+            Fact::PromptClosed(id) => {
+                if self.prompt.as_ref().is_some_and(|p| p.id == id) {
+                    self.clear_prompt();
+                    self.set_status("pairing request ended".into());
                 }
             }
             Fact::Error(e) => self.set_status(e),
@@ -195,7 +207,9 @@ impl State {
 
     /// Answer the pending prompt: `None` rejects, `Some(text)` accepts.
     fn answer_prompt(&mut self, reply: Option<String>) {
-        let _ = self.engine.cmds.send(Cmd::AnswerPrompt(reply));
+        if let Some(p) = &self.prompt {
+            let _ = self.engine.cmds.send(Cmd::AnswerPrompt(p.id, reply));
+        }
         self.clear_prompt();
     }
 
@@ -341,6 +355,11 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
     // safely rejects, so you can never get stuck. Everything else is ignored
     // while it's up.
     if let Some(kind) = state.prompt.as_ref().map(|p| p.kind) {
+        // Esc always rejects immediately; anything that could *accept* waits
+        // out the grace period.
+        if key.code != KeyCode::Esc && state.prompt_at.elapsed() < PROMPT_GRACE {
+            return false;
+        }
         match kind {
             PromptKind::Confirm => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => state.answer_prompt(Some(String::new())),
@@ -360,7 +379,7 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
                 _ => {}
             },
             PromptKind::Pin => match key.code {
-                KeyCode::Char(c) => state.prompt_input.push(c),
+                KeyCode::Char(c) if !ctrl && !alt => state.prompt_input.push(c),
                 KeyCode::Backspace => {
                     state.prompt_input.pop();
                 }
@@ -532,11 +551,7 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
     let line = if let Some(p) = &state.prompt {
         // The pairing request, surfaced inline at the locus of attention — not
         // a modal that covers the list. A device-name prefix when we know it.
-        let who = state
-            .results
-            .iter()
-            .find(|d| d.address == p.address)
-            .and_then(|d| d.name.clone());
+        let who = state.bluez.get(&p.address).and_then(|d| d.name.clone());
         let mut spans = vec![Span::styled(" ", warn)];
         if matches!(p.kind, PromptKind::Passkey | PromptKind::Pin) {
             spans.push(Span::styled(format!("{} ", p.message), warn));

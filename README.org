@@ -86,7 +86,7 @@ Actions on the selected device:
 - *hold Alt-U* → forget (unpair). The hold is the confirmation.
 - *Ctrl-V* → toggle the detail strip.
 
-Pairing passkeys and confirmations appear inline in the status line and are answered with Enter / Esc.
+Pairing passkeys and confirmations appear inline in the status line and are answered with Enter / Esc. gorm only answers pairing requests for a device you are connecting or pairing from the picker; a request from any other device is rejected and noted in the status line — select that device and press Alt-P to pair it deliberately.
 
 * Config
 

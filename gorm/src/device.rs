@@ -151,6 +151,9 @@ pub enum PromptKind {
 /// A pairing-agent request surfaced to the user, rendered in the status line.
 #[derive(Debug, Clone)]
 pub struct Prompt {
+    /// Identifies this request, so an answer can only ever reach the prompt
+    /// the user was looking at and a cancellation can dismiss exactly it.
+    pub id: u64,
     pub address: String,
     pub kind: PromptKind,
     /// The fully-rendered line shown to the user (includes any passkey).
@@ -174,6 +177,9 @@ pub enum Fact {
     },
     /// The pairing agent needs the user (passkey confirmation / entry).
     AgentPrompt(Prompt),
+    /// The prompt with this id is over without an answer from us — BlueZ
+    /// cancelled it or it timed out. Dismiss it if it is still showing.
+    PromptClosed(u64),
     /// Something went wrong (shown in the status line).
     Error(String),
 }
@@ -195,5 +201,5 @@ pub enum Cmd {
     Unpair(String),
     /// Answer the pending agent prompt: `None` rejects, `Some(text)` accepts
     /// (text is the entered passkey/PIN, or empty for a yes/no confirmation).
-    AnswerPrompt(Option<String>),
+    AnswerPrompt(u64, Option<String>),
 }
