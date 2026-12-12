@@ -14,7 +14,7 @@ A small Rust workspace of two live device pickers for a Linux desktop, plus two 
 **Shared library crates:**
 
 - **levelup-core** — leaf helpers with no TUI deps: `init_tracing`, `sanitize_display`, `fuzzy` (nucleo matcher/pattern), `xdg` (config path), `completions` (shared `clap_complete` subcommand plumbing).
-- **levelup-tui** — picker building blocks: `config` (ANSI palette / layout enums + TOML loader), `editing` (readline cursor/kill helpers), `terminal` (`/dev/tty` alternate-screen setup/teardown).
+- **levelup-tui** — picker building blocks: `config` (ANSI palette / layout enums + TOML loader), `editing` (readline cursor/kill helpers), `highlight` (fuzzy-match spans for a table cell), `terminal` (`/dev/tty` alternate-screen setup/teardown).
 
 ## Workspace shape
 
@@ -46,13 +46,14 @@ cargo run -p gorm -- scan
 A **toolkit, not a framework** — shared *leaf helpers and types*, while each tool keeps its own `State`, event loop, and render code. Deliberate: heimdall's one-way discovery feed and gorm's bidirectional command/prompt flow don't fit one generic `Picker` abstraction.
 
 - **levelup-core** — no ratatui/crossterm deps.
-  - `fuzzy::{matcher, pattern}` — nucleo with fzf defaults (`CaseMatching::Smart` + `Normalization::Smart`). Each tool runs its own scoring loop and highlights matched indices per table cell (`highlight_cell` in each `tui.rs`).
+  - `fuzzy::{matcher, pattern}` — nucleo with fzf defaults (`CaseMatching::Smart` + `Normalization::Smart`). Each tool runs its own scoring loop; per-cell highlighting is `levelup_tui::highlight::highlight_cell`.
   - `xdg::{config_home, config_file}` — `config_file(app)` → `Option<PathBuf>` for `<config_home>/<app>/config.toml`; `None` degrades to defaults.
   - `completions::{print, detect_shell}` + re-exported `Shell` — both CLIs declare `Completions { shell: Option<Shell> }` (alias `comp`) and call `completions::print(&mut Cli::command(), bin, shell)`; `SHELL` defaults to `$SHELL`'s basename, erroring if undetectable.
   - `init_tracing(env_var)` — stderr subscriber, EnvFilter syntax, default `info`.
   - `sanitize_display` — neutralises control bytes so device-supplied strings (hostnames, Bluetooth names, mDNS/SSDP text) can't drive the terminal. **Every externally-sourced string must pass through it before rendering.**
-- **levelup-tui** — depends on ratatui/crossterm.
-  - `config::{ColorName, Layout, load_or_default}` — named-ANSI palette, layout enum, generic `load_or_default::<T>(Option<PathBuf>)` loader (warn-and-default on bad TOML). Each tool's `config.rs` is a thin shim: `pub use` the enums, declare its own `Config`/`Colors`, call the loader.
+- **levelup-tui** — depends on levelup-core + ratatui/crossterm.
+  - `config::{ColorName, Layout, load}` — named-ANSI palette, layout enum, generic `load::<T>(Option<PathBuf>) -> (T, Option<String>)` loader: defaults on a missing or bad file, plus a one-line problem message the picker shows in its status line at startup (a typo must not silently reset every setting). Each tool's `config.rs` is a thin shim: `pub use` the enums, declare its own `Config`/`Colors`, call the loader.
+  - `highlight::highlight_cell(text, pattern, matcher, base, matched_style)` — sanitises the text, then styles the fuzzy-matched characters. It matches over a `char` slice (`Utf32Str::Unicode`), **not** `Utf32Str::new`, which indexes non-ASCII text by grapheme and would misalign the highlight.
   - `editing::{prev_offset, next_offset, delete_back, delete_forward, kill_to_end, kill_line, delete_word}` — operate on a `String` + byte-offset cursor kept on a UTF-8 char boundary; return `bool` (changed?).
   - `terminal::{setup, restore, enable_keyboard_enhancement, disable_keyboard_enhancement}` — `setup` opens `/dev/tty` (not stdout) and returns a `File`-backed terminal, so the alternate screen never lands on stdout and piped output stays clean. The keyboard-enhancement pair turns on the Kitty protocol where supported (gorm uses it for real key-release events).
 
@@ -67,7 +68,7 @@ A **toolkit, not a framework** — shared *leaf helpers and types*, while each t
 - `oui` — MAC → vendor from the bundled `mac_oui` database; `src/mac.rs` holds the MAC bit semantics (locally-administered / randomised addresses).
 - `engine` — three background threads (ARP sweep loop every 12 s, continuous mDNS browse, SSDP poll every 20 s) streaming `Seen` facts over `std::sync::mpsc`. Threads exit when the receiver is dropped. The ARP thread owns its own tokio runtime for the async connects.
 
-**TUI** (`src/tui.rs`). Sync ratatui loop, 100 ms tick; drains the engine channel each tick and merges devices by IP. Presence-first: each row shows last-seen age, dims after `WARN_SECS` (25 s), and is dropped after `DROP` (120 s). Actions (`src/actions.rs`): Enter opens `http://IP` (`xdg-open`), Ctrl-S ssh (tears down the terminal, runs ssh, calls `terminal::setup` again), Ctrl-Y copies the IP (`wl-copy`/`xclip`), Tab runs an on-demand TCP port scan, Ctrl-V toggles the detail strip.
+**TUI** (`src/tui.rs`). Sync ratatui loop, 100 ms tick; drains the engine channel each tick and merges devices by IP (a `Seen` carries the `Instant` it was observed, so ages stay right even when the loop was blocked in ssh; a new MAC on an IP resets the row). mDNS and SSDP hits are only accepted for addresses on a local network (`discover::on_local_net`), SSDP only from HTTP 200 replies, with label length and per-device service count capped. Presence-first: each row shows last-seen age, dims after `WARN_SECS` (25 s), and is dropped after `DROP` (120 s). Actions (`src/actions.rs`): Enter opens `http://IP` (`xdg-open`), Ctrl-S ssh (tears down the terminal, runs ssh, calls `terminal::setup` again), Ctrl-Y copies the IP (`wl-copy`/`xclip`), Tab runs an on-demand TCP port scan (one in flight per device; the result is reported in the status line), Ctrl-V toggles the detail strip.
 
 ## gorm architecture
 
@@ -81,7 +82,7 @@ A **toolkit, not a framework** — shared *leaf helpers and types*, while each t
 - **Cancellation is observed.** bluer *drops* the request future when BlueZ cancels or times out; `PromptGuard`'s `Drop` frees the slot and sends `Fact::PromptClosed(id)`, which is the only thing that dismisses a prompt in the TUI (not `ActionResult`).
 - The slot and `Wanted` are `std::sync::Mutex` (needed in `Drop`); never hold them across an `.await`.
 
-**TUI** (`src/tui.rs`). Same shape as heimdall's. `State.bluez` is replaced wholesale on each snapshot. Connected and in-range devices rank first; known-but-silent ones dim. Actions: Enter connect/disconnect, Alt-P pair, Ctrl-T trust, Alt-B block, **hold** Alt-U (650 ms) to forget — the hold is the confirmation, with a latch so holding past the meter can't forget a second device. Key release comes from the Kitty keyboard protocol when available, otherwise a repeat-gap heuristic. Pairing prompts render inline in the status line (not a modal), answered with Enter/Esc. A new prompt ignores accepting keys for `PROMPT_GRACE` (600 ms) so a keystroke already in flight can't confirm an unread passkey; Esc rejects immediately.
+**TUI** (`src/tui.rs`). Same shape as heimdall's. `State.bluez` is replaced wholesale on each snapshot. Connected and in-range devices rank first; known-but-silent ones dim. Actions: Enter connect/disconnect, Alt-P pair, Ctrl-T trust, Alt-B block, **hold** Alt-U (650 ms) to forget — the hold is the confirmation. The gesture is the `Hold` state machine in `src/hold.rs` (clock passed in, unit-tested); its guarantees are load-bearing: a tap never fires (firing needs at least one key auto-repeat, so a lost key-release can't trigger it), it only forgets the device it was armed on (a selection change cancels and latches until release), and one hold forgets one device. Release is detected by a Kitty key-up event when available and by a gap in auto-repeats everywhere. Rows within a rank tier sort by signal *bars*, not raw RSSI, so they don't reshuffle on every poll. Pairing prompts render inline in the status line (not a modal), answered with Enter/Esc. A new prompt ignores accepting keys for `PROMPT_GRACE` (600 ms) so a keystroke already in flight can't confirm an unread passkey; Esc rejects immediately.
 
 ## Conventions shared by both pickers
 

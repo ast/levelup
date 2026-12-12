@@ -153,8 +153,18 @@ async fn run(fact_tx: &UnboundedSender<Fact>, mut cmd_rx: UnboundedReceiver<Cmd>
     // resumes (next tick) once the count hits zero. The user never manages it.
     let inflight = Arc::new(AtomicUsize::new(0));
     let mut ticker = tokio::time::interval(POLL);
-
-    let _ = fact_tx.send(Fact::Snapshot(read_all(&adapter, vendors.as_ref()).await));
+    // A slow poll must not be followed by a burst of catch-up polls.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Problems that would otherwise only be logged — and under the picker no
+    // log is visible. Each is reported once when it starts, not every second.
+    let mut discovery_problem = Problem::default();
+    let mut listing_problem = Problem::default();
+    if discovery.is_none() {
+        discovery_problem.report(
+            fact_tx,
+            "discovery unavailable — showing known devices only",
+        );
+    }
 
     loop {
         tokio::select! {
@@ -216,12 +226,24 @@ async fn run(fact_tx: &UnboundedSender<Fact>, mut cmd_rx: UnboundedReceiver<Cmd>
                 // Resume discovery once nothing is acting on the adapter.
                 if discovery.is_none() && inflight.load(Ordering::SeqCst) == 0 {
                     discovery = start_discovery(&adapter).await;
+                    match discovery {
+                        Some(_) => discovery_problem.clear(),
+                        None => discovery_problem.report(
+                            fact_tx,
+                            "discovery unavailable — showing known devices only",
+                        ),
+                    }
                 }
-                if fact_tx
-                    .send(Fact::Snapshot(read_all(&adapter, vendors.as_ref()).await))
-                    .is_err()
-                {
-                    break; // TUI gone
+                match read_all(&adapter, vendors.as_ref()).await {
+                    Ok(devices) => {
+                        listing_problem.clear();
+                        if fact_tx.send(Fact::Snapshot(devices)).is_err() {
+                            break; // TUI gone
+                        }
+                    }
+                    // Keep the last good snapshot on screen, but say it is stale.
+                    Err(e) => listing_problem
+                        .report(fact_tx, &format!("cannot read devices from BlueZ: {e}")),
                 }
             }
         }
@@ -239,6 +261,24 @@ async fn start_discovery(adapter: &bluer::Adapter) -> Option<Discovery> {
             warn!(error = %e, "start discovery");
             None
         }
+    }
+}
+
+/// De-duplicates a recurring problem report: `report` sends the message only
+/// when it differs from the last one sent, `clear` re-arms it.
+#[derive(Default)]
+struct Problem(Option<String>);
+
+impl Problem {
+    fn report(&mut self, fact_tx: &UnboundedSender<Fact>, message: &str) {
+        if self.0.as_deref() != Some(message) {
+            let _ = fact_tx.send(Fact::Error(message.to_string()));
+            self.0 = Some(message.to_string());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -528,16 +568,15 @@ async fn ready_adapter(session: &bluer::Session) -> Result<bluer::Adapter> {
 }
 
 /// Read every device the adapter knows into our model. Per-device property
-/// reads that fail are treated as "unknown" rather than aborting the snapshot.
-pub async fn read_all(adapter: &bluer::Adapter, vendors: Option<&Vendors>) -> Vec<BtDevice> {
+/// reads that fail are treated as "unknown" rather than aborting the snapshot;
+/// failing to list the devices at all is an error, so the caller can tell
+/// "BlueZ knows no devices" from "BlueZ didn't answer".
+pub async fn read_all(
+    adapter: &bluer::Adapter,
+    vendors: Option<&Vendors>,
+) -> bluer::Result<Vec<BtDevice>> {
     let mut devices = Vec::new();
-    let addrs = match adapter.device_addresses().await {
-        Ok(a) => a,
-        Err(e) => {
-            warn!(error = %e, "list device addresses");
-            return devices;
-        }
-    };
+    let addrs = adapter.device_addresses().await?;
     for addr in addrs {
         let Ok(dev) = adapter.device(addr) else {
             continue;
@@ -578,7 +617,7 @@ pub async fn read_all(adapter: &bluer::Adapter, vendors: Option<&Vendors>) -> Ve
             profiles: crate::device::Profile::from_uuids(&short_uuids),
         });
     }
-    devices
+    Ok(devices)
 }
 
 /// One-shot snapshot for `gorm scan` — powers the adapter on, then reads once.
@@ -588,7 +627,9 @@ pub async fn scan_once() -> Result<Vec<BtDevice>> {
         .context("connect to BlueZ over D-Bus")?;
     let adapter = ready_adapter(&session).await?;
     let vendors = Vendors::load();
-    Ok(read_all(&adapter, vendors.as_ref()).await)
+    read_all(&adapter, vendors.as_ref())
+        .await
+        .context("list devices")
 }
 
 #[cfg(test)]

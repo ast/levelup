@@ -50,6 +50,7 @@ impl Default for Colors {
     }
 }
 
-pub fn load_or_default() -> Config {
-    levelup_tui::config::load_or_default(levelup_core::xdg::config_file("heimdall"))
+/// The config, plus a message to show the user if the file had to be ignored.
+pub fn load() -> (Config, Option<String>) {
+    levelup_tui::config::load(levelup_core::xdg::config_file("heimdall"))
 }

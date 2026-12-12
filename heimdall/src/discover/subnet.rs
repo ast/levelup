@@ -50,6 +50,11 @@ impl LocalNet {
         iface == self.iface && u32::from(ip) & self.mask == self.net
     }
 
+    /// Is `ip` an address on this network (whatever interface it was heard on)?
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        u32::from(ip) & self.mask == self.net
+    }
+
     /// Is `ip` inside the range swept each cycle?
     pub fn in_window(&self, ip: Ipv4Addr) -> bool {
         (self.window.0..=self.window.1).contains(&u32::from(ip))

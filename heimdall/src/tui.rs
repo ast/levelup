@@ -4,7 +4,7 @@
 //! IP, so the list fills in live; each device shows its last-seen age and **dims
 //! when it goes quiet, dropping after a timeout** — the view is who's up *now*.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use levelup_core::sanitize_display;
+use levelup_tui::highlight::highlight_cell;
 use levelup_tui::{editing, terminal};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -53,6 +54,8 @@ struct State {
     /// Results of on-demand port scans flow back here.
     ports_tx: Sender<(Ipv4Addr, Vec<u16>)>,
     ports_rx: Receiver<(Ipv4Addr, Vec<u16>)>,
+    /// Devices with a port scan in flight, so a held Tab can't stack scans.
+    scanning: HashSet<Ipv4Addr>,
     /// Transient action feedback (message + when set).
     status: Option<(String, Instant)>,
     /// Detail strip visible? Toggled with Ctrl-V; seeded from `cfg.preview`.
@@ -71,11 +74,11 @@ enum Step {
 const STATUS_LINGER: Duration = Duration::from_secs(4);
 
 pub fn run() -> Result<()> {
-    let cfg = config::load_or_default();
+    let (cfg, config_problem) = config::load();
     let cidrs = discover::local_cidrs().join(", ");
     let engine = engine::spawn();
     let mut term = terminal::setup()?;
-    let result = run_loop(&mut term, engine, cidrs, &cfg);
+    let result = run_loop(&mut term, engine, cidrs, &cfg, config_problem);
     terminal::restore(&mut term).ok();
     result
 }
@@ -85,6 +88,7 @@ fn run_loop(
     engine: Engine,
     cidrs: String,
     cfg: &Config,
+    config_problem: Option<String>,
 ) -> Result<()> {
     let (ports_tx, ports_rx) = mpsc::channel();
     let mut state = State {
@@ -97,7 +101,8 @@ fn run_loop(
         cidrs,
         ports_tx,
         ports_rx,
-        status: None,
+        scanning: HashSet::new(),
+        status: config_problem.map(|msg| (msg, Instant::now())),
         show_detail: cfg.preview,
     };
 
@@ -108,6 +113,15 @@ fn run_loop(
         }
         // Apply any finished port scans.
         while let Ok((ip, ports)) = state.ports_rx.try_recv() {
+            state.scanning.remove(&ip);
+            // Say what was found: without this, "scanned, nothing open" looks
+            // exactly like "never scanned".
+            state.set_status(if ports.is_empty() {
+                format!("{ip}: no common ports open")
+            } else {
+                let list: Vec<String> = ports.iter().map(u16::to_string).collect();
+                format!("{ip}: open {}", list.join(", "))
+            });
             if let Some(e) = state.devices.get_mut(&ip) {
                 e.device.open_ports = ports;
             }
@@ -132,12 +146,22 @@ fn run_loop(
                     // ssh takes over the terminal: drop the alternate screen,
                     // run it in the foreground, then re-enter the picker.
                     terminal::restore(term).ok();
-                    let _ = std::process::Command::new("ssh")
+                    let outcome = std::process::Command::new("ssh")
                         .arg(ip.to_string())
                         .status();
                     *term = terminal::setup()?;
                     let _ = term.clear();
-                    state.set_status(format!("returned from ssh {ip}"));
+                    // ssh's own error scrolled away with the primary screen,
+                    // so carry the outcome into the status line.
+                    state.set_status(match outcome {
+                        Ok(s) if s.success() => format!("returned from ssh {ip}"),
+                        Ok(s) => match s.code() {
+                            Some(255) => format!("ssh {ip} failed (could not connect)"),
+                            Some(code) => format!("ssh {ip} exited with status {code}"),
+                            None => format!("ssh {ip} was killed by a signal"),
+                        },
+                        Err(e) => format!("could not run ssh: {e}"),
+                    });
                 }
             }
         }
@@ -146,12 +170,12 @@ fn run_loop(
 
 impl State {
     fn merge(&mut self, seen: Seen) {
-        let now = Instant::now();
+        // Age from when the engine observed it, not from when we drained it.
         let e = self.devices.entry(seen.ip).or_insert_with(|| Entry {
             device: Device::new(seen.ip),
-            last_seen: now,
+            last_seen: seen.at,
         });
-        e.last_seen = now;
+        e.last_seen = e.last_seen.max(seen.at);
         if let Some(m) = seen.mac {
             // A different MAC on the same IP is a different device (DHCP lease
             // reuse): don't let it inherit the old hostname/services/ports.
@@ -287,8 +311,14 @@ fn handle_key(key: KeyEvent, state: &mut State) -> Step {
         // Tab → on-demand TCP port scan of the selected device.
         KeyCode::Tab => {
             if let Some(ip) = state.selected_ip() {
-                actions::scan_ports(ip, state.ports_tx.clone());
-                state.set_status(format!("scanning ports on {ip}…"));
+                if !state.scanning.insert(ip) {
+                    state.set_status(format!("already scanning {ip}…"));
+                } else if let Err(e) = actions::scan_ports(ip, state.ports_tx.clone()) {
+                    state.scanning.remove(&ip);
+                    state.set_status(format!("could not start port scan: {e}"));
+                } else {
+                    state.set_status(format!("scanning ports on {ip}…"));
+                }
             }
         }
         // Ctrl-V → show/hide the detail strip.
@@ -525,56 +555,6 @@ fn render_list(f: &mut ratatui::Frame<'_>, state: &mut State, cfg: &Config, area
         )
         .highlight_symbol("> ");
     f.render_stateful_widget(table, area, &mut state.table_state);
-}
-
-/// Build a cell `Line`, colouring the query's matched characters in
-/// `matched_style` (the rest in `base`). When the whole query matches *this*
-/// cell, its hit positions light up — so a single-term search (`hue`, `192`,
-/// `ubiquiti`) highlights wherever it lands. Same `Pattern::indices` mechanism
-/// the other tools use.
-fn highlight_cell(
-    text: &str,
-    pattern: Option<&nucleo_matcher::pattern::Pattern>,
-    matcher: &mut nucleo_matcher::Matcher,
-    base: Style,
-    matched_style: Style,
-) -> Line<'static> {
-    let text = sanitize_display(text);
-    let Some(pattern) = pattern else {
-        return Line::from(Span::styled(text, base));
-    };
-    let mut buf = Vec::new();
-    let mut idx = Vec::new();
-    let hay = nucleo_matcher::Utf32Str::new(&text, &mut buf);
-    if pattern.indices(hay, matcher, &mut idx).is_none() {
-        return Line::from(Span::styled(text, base));
-    }
-    idx.sort_unstable();
-    idx.dedup();
-
-    let mut spans = Vec::new();
-    let mut run = String::new();
-    let mut run_match = false;
-    let mut it = idx.iter().copied().peekable();
-    for (i, c) in text.chars().enumerate() {
-        let is_match = it.peek() == Some(&(i as u32));
-        if is_match {
-            it.next();
-        }
-        if is_match != run_match && !run.is_empty() {
-            let style = if run_match { matched_style } else { base };
-            spans.push(Span::styled(std::mem::take(&mut run), style));
-        }
-        run_match = is_match;
-        run.push(c);
-    }
-    if !run.is_empty() {
-        spans.push(Span::styled(
-            run,
-            if run_match { matched_style } else { base },
-        ));
-    }
-    Line::from(spans)
 }
 
 /// Horizontal detail strip (bottom): everything Heimdall knows about the

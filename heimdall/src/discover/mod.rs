@@ -38,6 +38,9 @@ pub async fn scan_once() -> Vec<Device> {
         d.mac = Some(mac);
     }
     for hit in mdns {
+        if !on_local_net(&nets, hit.ip) {
+            continue;
+        }
         let d = map.entry(hit.ip).or_insert_with(|| Device::new(hit.ip));
         if d.hostname.is_none() {
             d.hostname = hit.hostname;
@@ -45,10 +48,21 @@ pub async fn scan_once() -> Vec<Device> {
         d.add_service(&hit.service);
     }
     for hit in ssdp {
+        if !on_local_net(&nets, hit.ip) {
+            continue;
+        }
         let d = map.entry(hit.ip).or_insert_with(|| Device::new(hit.ip));
         d.add_service(&hit.service);
     }
     map.into_values().collect()
+}
+
+/// Is `ip` on one of the local networks? mDNS records and SSDP replies carry
+/// whatever addresses the sender likes — a host advertising its `docker0`
+/// address, or a spoofed datagram — and those must not become device rows.
+/// With no detected network at all there is nothing to judge by, so accept.
+pub fn on_local_net(nets: &[subnet::LocalNet], ip: Ipv4Addr) -> bool {
+    nets.is_empty() || nets.iter().any(|n| n.contains(ip))
 }
 
 /// One ARP cycle: probe every swept network, then return the `(ip, mac)`

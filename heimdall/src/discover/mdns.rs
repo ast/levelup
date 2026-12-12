@@ -85,15 +85,25 @@ pub fn run(tx: std::sync::mpsc::Sender<crate::device::Seen>) {
         .iter()
         .filter_map(|t| daemon.browse(t).ok().map(|rx| (*t, rx)))
         .collect();
+    // Local networks, re-detected now and then so a network change is noticed.
+    let mut nets = super::subnet::detect();
+    let mut nets_at = std::time::Instant::now();
     loop {
+        if nets_at.elapsed() > Duration::from_secs(30) {
+            nets = super::subnet::detect();
+            nets_at = std::time::Instant::now();
+        }
         for (ty, rx) in &receivers {
             while let Ok(ev) = rx.try_recv() {
                 if let ServiceEvent::ServiceResolved(info) = ev {
                     let host = info.get_hostname().trim_end_matches('.').to_string();
                     let host = (!host.is_empty()).then_some(host);
                     for addr in info.get_addresses() {
-                        if let IpAddr::V4(v4) = addr {
+                        if let IpAddr::V4(v4) = addr
+                            && super::on_local_net(&nets, *v4)
+                        {
                             let seen = crate::device::Seen {
+                                at: std::time::Instant::now(),
                                 ip: *v4,
                                 mac: None,
                                 vendor: None,

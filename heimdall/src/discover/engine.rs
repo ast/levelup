@@ -5,7 +5,7 @@
 
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::device::Seen;
 use crate::discover::{self, mdns, oui, ssdp, subnet};
@@ -42,6 +42,7 @@ pub fn spawn() -> Engine {
                     for (ip, mac) in discover::sweep_and_read(&nets).await {
                         let vendor = vendors.as_ref().and_then(|v| v.lookup(&mac));
                         let seen = Seen {
+                            at: Instant::now(),
                             ip,
                             mac: Some(mac),
                             vendor,
@@ -69,8 +70,15 @@ pub fn spawn() -> Engine {
         let tx = tx.clone();
         thread::spawn(move || {
             loop {
+                let nets = subnet::detect();
                 for hit in ssdp::collect(Duration::from_secs(2)) {
+                    // Anyone can send a datagram to our socket; only list
+                    // responders that are actually on a local network.
+                    if !discover::on_local_net(&nets, hit.ip) {
+                        continue;
+                    }
                     let seen = Seen {
+                        at: Instant::now(),
                         ip: hit.ip,
                         mac: None,
                         vendor: None,

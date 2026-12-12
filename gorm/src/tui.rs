@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use levelup_core::{fuzzy, sanitize_display};
+use levelup_tui::highlight::highlight_cell;
 use levelup_tui::{editing, terminal};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -28,6 +29,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use crate::config::{self, Config};
 use crate::device::{BtDevice, Cmd, Fact, Prompt, PromptKind};
 use crate::engine::{self, Engine};
+use crate::hold::Hold;
 
 const TICK: Duration = Duration::from_millis(50);
 const STATUS_LINGER: Duration = Duration::from_secs(4);
@@ -35,12 +37,6 @@ const STATUS_LINGER: Duration = Duration::from_secs(4);
 /// Enter already on its way (a double-tap on connect, a `y` being typed into
 /// the query) can't confirm a passkey nobody has read. Esc rejects at once.
 const PROMPT_GRACE: Duration = Duration::from_millis(600);
-/// How long Alt-U must be held before unpair (forget) fires.
-const UNPAIR_HOLD: Duration = Duration::from_millis(650);
-/// Fallback only (terminals without key-release events): if no Alt-U repeat
-/// arrives within this gap, assume the key was released → disarm. When the
-/// Kitty keyboard protocol is active we use real release events instead.
-const UNPAIR_RELEASE_GAP: Duration = Duration::from_millis(200);
 
 struct State {
     query: String,
@@ -64,25 +60,19 @@ struct State {
     prompt_input: String,
     /// When the pending prompt appeared (see [`PROMPT_GRACE`]).
     prompt_at: Instant,
-    /// `Some((started_at, address))` while Alt-U is held; drives the unpair
-    /// meter. The address is captured at arm time so the forget can only ever
-    /// land on the device the hold started on.
-    unpair_arm: Option<(Instant, String)>,
-    unpair_last: Instant,
-    /// Latched after a forget fires; blocks re-arming until the key is released,
-    /// so holding past the meter can't unpair a second device.
-    unpair_consumed: bool,
+    /// The hold-Alt-U-to-forget gesture (see `hold.rs` for its guarantees).
+    unpair: Hold,
 }
 
 pub fn run() -> Result<()> {
-    let cfg = config::load_or_default();
+    let (cfg, config_problem) = config::load();
     let engine = engine::spawn();
     let mut term = terminal::setup()?;
-    // Negotiate the Kitty keyboard protocol so held keys report real release
-    // events (a steady, jitter-free hold meter). Best-effort: false on terminals
-    // that don't support it, where we fall back to the repeat-timeout heuristic.
+    // Negotiate the Kitty keyboard protocol so a held key reports a real
+    // release event, ending the hold-to-forget gesture instantly. Best-effort:
+    // without it the gesture notices release from the gap in key repeats.
     let kbd_enhanced = terminal::enable_keyboard_enhancement(&mut term);
-    let result = run_loop(&mut term, engine, &cfg, kbd_enhanced);
+    let result = run_loop(&mut term, engine, &cfg, config_problem);
     terminal::disable_keyboard_enhancement(&mut term, kbd_enhanced);
     terminal::restore(&mut term).ok();
     result
@@ -92,7 +82,7 @@ fn run_loop(
     term: &mut Terminal<CrosstermBackend<File>>,
     engine: Engine,
     cfg: &Config,
-    kbd_enhanced: bool,
+    config_problem: Option<String>,
 ) -> Result<()> {
     let mut state = State {
         query: String::new(),
@@ -103,14 +93,12 @@ fn run_loop(
         show_detail: cfg.preview,
         results: Vec::new(),
         table_state: TableState::default(),
-        status: None,
+        status: config_problem.map(|msg| (msg, Instant::now())),
         fatal: None,
         prompt: None,
         prompt_input: String::new(),
         prompt_at: Instant::now(),
-        unpair_arm: None,
-        unpair_last: Instant::now(),
-        unpair_consumed: false,
+        unpair: Hold::new(Instant::now()),
     };
 
     loop {
@@ -132,37 +120,17 @@ fn run_loop(
 
         if event::poll(TICK)?
             && let Event::Key(key) = event::read()?
-            && handle_key(key, &mut state, kbd_enhanced)
+            && handle_key(key, &mut state)
         {
             return Ok(());
         }
 
-        let now = Instant::now();
-        // Fallback release detection (no Kitty protocol): a gap in key repeats
-        // means the key was let go → disarm and clear the post-fire latch.
-        if !kbd_enhanced && now.duration_since(state.unpair_last) > UNPAIR_RELEASE_GAP {
-            state.unpair_arm = None;
-            state.unpair_consumed = false;
-        }
-        // The hold is only valid for the device it started on: if the selection
-        // has moved (list reordered, device vanished, query edited), disarm
-        // rather than forget whatever is selected now.
-        let selected = state.selected_info();
-        if let Some((_, armed)) = &state.unpair_arm
-            && selected.as_ref().map(|s| &s.0) != Some(armed)
-        {
-            state.unpair_arm = None;
-        }
-        // Fire once Alt-U has been held long enough; latch so holding on can't
-        // forget a second device.
-        if let Some((start, _)) = &state.unpair_arm
-            && now.duration_since(*start) >= UNPAIR_HOLD
-        {
-            state.unpair_arm = None;
-            state.unpair_consumed = true;
-            if let Some((addr, name, _, _, _)) = selected {
-                state.dispatch(Cmd::Unpair(addr), format!("forgetting {name}…"));
-            }
+        // Advance the hold-to-forget gesture; it yields the address to forget
+        // at most once per hold, and only ever the device it was armed on.
+        let selected = state.selected_addr();
+        if let Some(addr) = state.unpair.tick(Instant::now(), selected.as_deref()) {
+            let name = state.display_name(&addr);
+            state.dispatch(Cmd::Unpair(addr), format!("forgetting {name}…"));
         }
     }
 }
@@ -227,6 +195,14 @@ impl State {
             self.bluez.clear();
             self.clear_prompt();
         }
+    }
+
+    /// A device's name for status messages, falling back to its address.
+    fn display_name(&self, address: &str) -> String {
+        self.bluez
+            .get(address)
+            .and_then(|d| d.name.clone())
+            .unwrap_or_else(|| address.to_string())
     }
 
     fn clear_prompt(&mut self) {
@@ -357,7 +333,9 @@ fn rank_tier(d: &BtDevice) -> u8 {
 fn rank_cmp(a: &BtDevice, b: &BtDevice) -> Ordering {
     rank_tier(a)
         .cmp(&rank_tier(b))
-        .then(b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
+        // By the signal *bars* shown, not raw dBm: RSSI jitters by a few dB on
+        // every poll, and sorting on it reshuffled the rows each second.
+        .then(b.rssi.map(signal_bars).cmp(&a.rssi.map(signal_bars)))
         .then_with(|| {
             a.name
                 .as_deref()
@@ -367,7 +345,7 @@ fn rank_cmp(a: &BtDevice, b: &BtDevice) -> Ordering {
 }
 
 /// Returns `true` when the picker should quit.
-fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
+fn handle_key(key: KeyEvent, state: &mut State) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
@@ -376,8 +354,7 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
     // (ignoring modifiers) since the user may lift Alt before U.
     if key.kind == KeyEventKind::Release {
         if matches!(key.code, KeyCode::Char('u')) {
-            state.unpair_arm = None;
-            state.unpair_consumed = false;
+            state.unpair.release();
         }
         return false;
     }
@@ -454,23 +431,14 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
                 );
             }
         }
-        // Hold Alt-U → unpair/forget. Arms on press; the loop fires once it's
+        // Hold Alt-U → unpair/forget. A press arms the gesture and each
+        // auto-repeat keeps it alive; the run loop fires it once it has been
         // held long enough. A single tap does nothing — forgetting a bond is
         // destructive, so it needs a sustained gesture (no modal yes/no
-        // dialog). `unpair_consumed` blocks re-arm
-        // after a fire until release. Without the Kitty protocol, auto-repeats
-        // re-confirm the hold (with the timeout heuristic doing release).
+        // dialog).
         KeyCode::Char('u') if alt => {
-            let now = Instant::now();
-            if !state.unpair_consumed {
-                let rearm = state.unpair_arm.is_none()
-                    || (!kbd_enhanced
-                        && now.duration_since(state.unpair_last) > UNPAIR_RELEASE_GAP);
-                if rearm {
-                    state.unpair_arm = state.selected_info().map(|s| (now, s.0));
-                }
-            }
-            state.unpair_last = now;
+            let target = state.selected_addr();
+            state.unpair.press(Instant::now(), target);
         }
         // Ctrl-T → toggle trusted (auto-reconnect without asking).
         KeyCode::Char('t') if ctrl => {
@@ -607,12 +575,8 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
             spans.push(Span::styled(format!("{prefix}{}", p.message), warn));
         }
         Line::from(spans)
-    } else if let Some((start, _)) = &state.unpair_arm {
-        let name = state
-            .selected()
-            .and_then(|d| d.name.clone())
-            .unwrap_or_else(|| "device".into());
-        let frac = start.elapsed().as_secs_f32() / UNPAIR_HOLD.as_secs_f32();
+    } else if let Some((addr, frac)) = state.unpair.progress(Instant::now()) {
+        let name = sanitize_display(&state.display_name(addr));
         Line::from(Span::styled(
             format!(" hold M-u to forget {name}  {}", meter(frac)),
             warn,
@@ -738,66 +702,26 @@ fn state_cell(d: &BtDevice) -> String {
 
 /// A 4-cell signal gauge from RSSI (dBm). `·` when the device isn't currently
 /// advertising (out of range, or already connected so it's gone quiet).
-fn signal_cell(rssi: Option<i16>) -> String {
-    let Some(r) = rssi else {
-        return "·".to_string();
-    };
-    let bars = match r {
+/// RSSI (dBm) → 0–4 signal bars.
+fn signal_bars(rssi: i16) -> usize {
+    match rssi {
         x if x >= -50 => 4,
         x if x >= -65 => 3,
         x if x >= -78 => 2,
         x if x >= -90 => 1,
         _ => 0,
+    }
+}
+
+fn signal_cell(rssi: Option<i16>) -> String {
+    let Some(r) = rssi else {
+        return "·".to_string();
     };
+    let bars = signal_bars(r);
     let glyphs = ["▁", "▃", "▅", "▇"];
     (0..4)
         .map(|i| if i < bars { glyphs[i] } else { " " })
         .collect()
-}
-
-fn highlight_cell(
-    text: &str,
-    pattern: Option<&nucleo_matcher::pattern::Pattern>,
-    matcher: &mut nucleo_matcher::Matcher,
-    base: Style,
-    matched_style: Style,
-) -> Line<'static> {
-    let text = sanitize_display(text);
-    let Some(pattern) = pattern else {
-        return Line::from(Span::styled(text, base));
-    };
-    let mut buf = Vec::new();
-    let mut idx = Vec::new();
-    let hay = nucleo_matcher::Utf32Str::new(&text, &mut buf);
-    if pattern.indices(hay, matcher, &mut idx).is_none() {
-        return Line::from(Span::styled(text, base));
-    }
-    idx.sort_unstable();
-    idx.dedup();
-
-    let mut spans = Vec::new();
-    let mut run = String::new();
-    let mut run_match = false;
-    let mut it = idx.iter().copied().peekable();
-    for (i, c) in text.chars().enumerate() {
-        let is_match = it.peek() == Some(&(i as u32));
-        if is_match {
-            it.next();
-        }
-        if is_match != run_match && !run.is_empty() {
-            let style = if run_match { matched_style } else { base };
-            spans.push(Span::styled(std::mem::take(&mut run), style));
-        }
-        run_match = is_match;
-        run.push(c);
-    }
-    if !run.is_empty() {
-        spans.push(Span::styled(
-            run,
-            if run_match { matched_style } else { base },
-        ));
-    }
-    Line::from(spans)
 }
 
 /// Horizontal detail strip: everything gorm knows about the selected device.

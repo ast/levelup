@@ -7,6 +7,7 @@
 mod config;
 mod device;
 mod engine;
+mod hold;
 mod oui;
 mod tui;
 
