@@ -26,7 +26,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TableRow, Table, TableState};
 use tokio::sync::mpsc::error::TryRecvError;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Layout};
 use crate::device::{BtDevice, Cmd, Fact, Prompt, PromptKind};
 use crate::engine::{self, Engine};
 use crate::hold::Hold;
@@ -62,6 +62,11 @@ struct State {
     prompt_at: Instant,
     /// The hold-Alt-U-to-forget gesture (see `hold.rs` for its guarantees).
     unpair: Hold,
+    /// `cfg.limit`: the most rows `results` will hold.
+    limit: usize,
+    /// Set when `bluez` or the query changed, so `refresh` (clone, score,
+    /// sort) runs only then rather than on every tick.
+    dirty: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -99,22 +104,30 @@ fn run_loop(
         prompt_input: String::new(),
         prompt_at: Instant::now(),
         unpair: Hold::new(Instant::now()),
+        limit: cfg.limit,
+        dirty: true,
     };
 
     loop {
         loop {
             match state.engine.facts.try_recv() {
-                Ok(fact) => state.apply(fact),
+                Ok(fact) => {
+                    state.apply(fact);
+                    state.dirty = true;
+                }
                 Err(TryRecvError::Empty) => break,
                 // The engine thread is gone. It normally says why first
                 // (`Fact::Fatal`); if it died without a word, say so ourselves.
                 Err(TryRecvError::Disconnected) => {
                     state.engine_stopped();
+                    state.dirty = true;
                     break;
                 }
             }
         }
-        state.refresh();
+        if std::mem::take(&mut state.dirty) {
+            state.refresh();
+        }
 
         term.draw(|f| render(f, &mut state, cfg))?;
 
@@ -300,6 +313,7 @@ impl State {
         if q.is_empty() {
             rows.sort_by(rank_cmp);
         }
+        rows.truncate(self.limit);
         self.results = rows;
 
         let idx = keep
@@ -346,6 +360,8 @@ fn rank_cmp(a: &BtDevice, b: &BtDevice) -> Ordering {
 
 /// Returns `true` when the picker should quit.
 fn handle_key(key: KeyEvent, state: &mut State) -> bool {
+    // Any key may edit the query or act on the data: recompute the view.
+    state.dirty = true;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
@@ -508,21 +524,37 @@ fn handle_key(key: KeyEvent, state: &mut State) -> bool {
 fn render(f: &mut ratatui::Frame<'_>, state: &mut State, cfg: &Config) {
     let area = f.area();
     let detail_h = if state.show_detail { 4 } else { 0 };
-    let chunks = LayoutWidget::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),           // list
-            Constraint::Length(detail_h), // detail strip
-            Constraint::Length(1),        // status / toolbar
-            Constraint::Length(1),        // search prompt
-        ])
-        .split(area);
-    render_list(f, state, cfg, chunks[0]);
+    // The list and its detail strip stay together; `layout` decides whether
+    // the status line and prompt sit below them (fzf-style) or above.
+    let (list, detail, status, prompt) = if cfg.layout == Layout::Bottom {
+        let c = LayoutWidget::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(detail_h),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        (c[0], c[1], c[2], c[3])
+    } else {
+        let c = LayoutWidget::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(detail_h),
+            ])
+            .split(area);
+        (c[2], c[3], c[1], c[0])
+    };
+    render_list(f, state, cfg, list);
     if detail_h > 0 {
-        render_detail(f, state, cfg, chunks[1]);
+        render_detail(f, state, cfg, detail);
     }
-    render_status(f, state, cfg, chunks[2]);
-    render_prompt(f, state, cfg, chunks[3]);
+    render_status(f, state, cfg, status);
+    render_prompt(f, state, cfg, prompt);
 }
 
 fn render_prompt(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: Rect) {

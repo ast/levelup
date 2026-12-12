@@ -87,6 +87,7 @@ A **toolkit, not a framework** — shared *leaf helpers and types*, while each t
 ## Conventions shared by both pickers
 
 - **Readline keymap** in the query prompt: Left/Right/Ctrl-B/Ctrl-F, Home/End/Ctrl-A/Ctrl-E, Backspace/Ctrl-H, Ctrl-W (word), Ctrl-U (line); Up/Down/Ctrl-P/Ctrl-N/PageUp/PageDown move the selection; Esc/Ctrl-C/Ctrl-G quit, Ctrl-D quits on an empty query.
-- **Config** at `$XDG_CONFIG_HOME/<tool>/config.toml`: `limit`, `layout` (`top` default | `bottom`), `preview`, `[colors]` (`selection_fg`, `selection_bg`, `match_fg`, `prompt_fg`, `status_fg`, `warn_fg`). All optional; bad TOML warns and falls back — never refuse to open the picker over a config error.
+- **Config** at `$XDG_CONFIG_HOME/<tool>/config.toml`: `limit` (max rows), `layout` (`bottom` default, fzf-style | `top` — where the prompt and status line sit), `preview`, `[colors]` (`selection_fg`, `selection_bg`, `match_fg`, `prompt_fg`, `status_fg`, `warn_fg`). All optional; bad TOML warns and falls back — never refuse to open the picker over a config error.
 - **Logging**: `tracing` → stderr via `HEIMDALL_LOG` / `GORM_LOG`. Only the `scan` subcommands install the subscriber — stderr output under the live picker would corrupt the screen.
+- **Recompute only when dirty.** `State::refresh` (clone, score, sort) runs only when `state.dirty` is set — by new engine data, a dropped device, or any key. The frame is still drawn every tick, because ages, the hold meter and status expiry are time-driven. New code that changes what the list shows must set `dirty`.
 - **No blocking in the TUI loop**: network and D-Bus work lives on engine threads and reaches the UI over channels.

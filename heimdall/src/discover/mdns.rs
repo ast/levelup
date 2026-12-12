@@ -71,8 +71,17 @@ pub fn collect(dur: Duration) -> Vec<MdnsHit> {
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    let _ = daemon.shutdown();
+    shutdown(&daemon);
     out
+}
+
+/// Stop the daemon and wait briefly for it to acknowledge. Dropping the
+/// receiver `shutdown()` returns makes the daemon log an error when it tries
+/// to reply ("failed to send response of shutdown").
+fn shutdown(daemon: &ServiceDaemon) {
+    if let Ok(done) = daemon.shutdown() {
+        let _ = done.recv_timeout(Duration::from_millis(500));
+    }
 }
 
 /// Browse continuously, streaming each resolved record to the engine. Runs
@@ -111,7 +120,7 @@ pub fn run(tx: std::sync::mpsc::Sender<crate::device::Seen>) {
                                 service: Some(service_label(ty)),
                             };
                             if tx.send(seen).is_err() {
-                                let _ = daemon.shutdown();
+                                shutdown(&daemon);
                                 return;
                             }
                         }

@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TableRow, Table, TableState};
 
 use crate::actions;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Layout};
 use crate::device::{Device, Seen};
 use crate::discover::{self, engine, engine::Engine};
 
@@ -60,6 +60,11 @@ struct State {
     status: Option<(String, Instant)>,
     /// Detail strip visible? Toggled with Ctrl-V; seeded from `cfg.preview`.
     show_detail: bool,
+    /// `cfg.limit`: the most rows `results` will hold.
+    limit: usize,
+    /// Set when `devices` or the query changed, so `refresh` (clone, score,
+    /// sort) runs only then rather than on every tick.
+    dirty: bool,
 }
 
 /// What the run loop must do after a key (most actions handle themselves; ssh
@@ -104,16 +109,20 @@ fn run_loop(
         scanning: HashSet::new(),
         status: config_problem.map(|msg| (msg, Instant::now())),
         show_detail: cfg.preview,
+        limit: cfg.limit,
+        dirty: true,
     };
 
     loop {
         // Drain everything the engine has discovered since last tick.
         while let Ok(seen) = state.engine.rx.try_recv() {
             state.merge(seen);
+            state.dirty = true;
         }
         // Apply any finished port scans.
         while let Ok((ip, ports)) = state.ports_rx.try_recv() {
             state.scanning.remove(&ip);
+            state.dirty = true;
             // Say what was found: without this, "scanned, nothing open" looks
             // exactly like "never scanned".
             state.set_status(if ports.is_empty() {
@@ -128,10 +137,14 @@ fn run_loop(
         }
         // Drop devices that have gone offline.
         let now = Instant::now();
+        let before = state.devices.len();
         state
             .devices
             .retain(|_, e| now.duration_since(e.last_seen) < DROP);
-        state.refresh();
+        state.dirty |= state.devices.len() != before;
+        if std::mem::take(&mut state.dirty) {
+            state.refresh();
+        }
 
         term.draw(|f| render(f, &mut state, cfg))?;
 
@@ -259,9 +272,8 @@ impl State {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.device.ip.cmp(&b.1.device.ip)));
             scored.into_iter().map(|(_, r)| r).collect()
         };
-        if q.is_empty() {
-            rows.sort_by_key(|r| r.device.ip);
-        }
+        // (No sort needed without a query: the map is already in IP order.)
+        rows.truncate(self.limit);
         self.results = rows;
 
         let idx = keep
@@ -276,6 +288,8 @@ impl State {
 }
 
 fn handle_key(key: KeyEvent, state: &mut State) -> Step {
+    // Any key may edit the query or act on the data: recompute the view.
+    state.dirty = true;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         // ---- quit -------------------------------------------------------
@@ -377,27 +391,41 @@ fn delete_word(state: &mut State) {
 fn render(f: &mut ratatui::Frame<'_>, state: &mut State, cfg: &Config) {
     let area = f.area();
     let detail_h = if state.show_detail { 4 } else { 0 };
-    // Bottom-anchored like the sibling tools: list on top, then the detail
-    // strip, with the status/toolbar and search prompt pinned to the bottom.
-    let chunks = LayoutWidget::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),           // list
-            Constraint::Length(detail_h), // detail strip
-            Constraint::Length(1),        // status / toolbar
-            Constraint::Length(1),        // search prompt (bottom row)
-        ])
-        .split(area);
-    render_list(f, state, cfg, chunks[0]);
+    // The list and its detail strip stay together; `layout` decides whether
+    // the status line and prompt sit below them (fzf-style) or above.
+    let (list, detail, status, prompt) = if cfg.layout == Layout::Bottom {
+        let c = LayoutWidget::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(detail_h),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        (c[0], c[1], c[2], c[3])
+    } else {
+        let c = LayoutWidget::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(detail_h),
+            ])
+            .split(area);
+        (c[2], c[3], c[1], c[0])
+    };
+    render_list(f, state, cfg, list);
     if detail_h > 0 {
-        render_detail(f, state, cfg, chunks[1]);
+        render_detail(f, state, cfg, detail);
     }
-    render_status(f, state, cfg, chunks[2]);
-    render_prompt(f, state, cfg, chunks[3]);
+    render_status(f, state, cfg, status);
+    render_prompt(f, state, cfg, prompt);
     // Scroll cues last, so they overlay the list's header / divider edges.
     // The detail strip's top border (when shown) is the natural bottom edge.
-    let divider_y = (detail_h > 0).then_some(chunks[1].y);
-    render_scroll_cues(f, state, cfg, chunks[0], divider_y);
+    let divider_y = (detail_h > 0).then_some(detail.y);
+    render_scroll_cues(f, state, cfg, list, divider_y);
 }
 
 /// Unobtrusive "there's more" cues: a dim `▲ N` at the list header's right edge

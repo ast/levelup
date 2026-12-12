@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use tracing::warn;
 
 /// Where the prompt sits: `"bottom"` (fzf-style) or `"top"`.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     Bottom,
@@ -17,7 +17,7 @@ pub enum Layout {
 }
 
 /// A subset of ANSI colour names.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorName {
     Black,

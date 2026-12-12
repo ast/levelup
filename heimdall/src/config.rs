@@ -9,7 +9,9 @@ pub use levelup_tui::config::{ColorName, Layout};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Most rows the list will hold.
     pub limit: usize,
+    /// Where the prompt and status line sit: `bottom` (fzf-style) or `top`.
     pub layout: Layout,
     pub preview: bool,
     pub colors: Colors,
@@ -19,7 +21,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             limit: 1000,
-            layout: Layout::Top,
+            layout: Layout::Bottom,
             preview: true,
             colors: Colors::default(),
         }

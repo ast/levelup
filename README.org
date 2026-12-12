@@ -96,7 +96,7 @@ Each tool reads =$XDG_CONFIG_HOME/<tool>/config.toml=. All keys are optional; ba
 
 #+begin_src toml
 limit = 1000            # max rows shown
-layout = "top"          # "top" | "bottom" (fzf-style, prompt on the bottom row)
+layout = "bottom"       # "bottom" (fzf-style, prompt on the bottom row) | "top"
 preview = true          # show the detail strip
 [colors]
 selection_fg = "black"
