@@ -584,6 +584,7 @@ dependencies = [
  "bluer",
  "clap",
  "crossterm",
+ "futures-core",
  "levelup-core",
  "levelup-tui",
  "mac_oui",

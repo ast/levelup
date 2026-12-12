@@ -27,10 +27,7 @@ pub async fn scan_once() -> Vec<Device> {
     // mDNS and SSDP listen on blocking threads while the ARP sweep runs.
     let mdns_h = tokio::task::spawn_blocking(|| mdns::collect(LISTEN));
     let ssdp_h = tokio::task::spawn_blocking(|| ssdp::collect(LISTEN));
-    for net in &nets {
-        arp::sweep(&net.hosts).await;
-    }
-    let arp = arp::read_arp_cache();
+    let arp = sweep_and_read(&nets).await;
     let mdns = mdns_h.await.unwrap_or_default();
     let ssdp = ssdp_h.await.unwrap_or_default();
 
@@ -54,7 +51,39 @@ pub async fn scan_once() -> Vec<Device> {
     map.into_values().collect()
 }
 
+/// One ARP cycle: probe every swept network, then return the `(ip, mac)`
+/// neighbours that belong to those networks.
+///
+/// The ARP cache is machine-wide, so it is filtered to the interfaces and
+/// networks we actually sweep — otherwise a neighbour on `docker0` or a VM
+/// bridge would be reported every cycle and, never being probed, never expire.
+///
+/// On a network too large to sweep whole, known neighbours outside the window
+/// (the gateway, say) are probed too. That keeps them listed while alive and
+/// lets the kernel fail their entry once they are gone.
+pub async fn sweep_and_read(nets: &[subnet::LocalNet]) -> Vec<(Ipv4Addr, String)> {
+    for net in nets {
+        let mut hosts = net.hosts();
+        hosts.extend(
+            arp::read_arp_cache()
+                .into_iter()
+                .filter(|e| net.owns(&e.iface, e.ip) && !net.in_window(e.ip))
+                .map(|e| e.ip),
+        );
+        arp::sweep(&hosts).await;
+    }
+    arp::read_arp_cache()
+        .into_iter()
+        .filter(|e| nets.iter().any(|n| n.owns(&e.iface, e.ip)))
+        .map(|e| (e.ip, e.mac))
+        .collect()
+}
+
 /// The CIDRs being scanned, for display.
 pub fn local_cidrs() -> Vec<String> {
-    subnet::detect().into_iter().map(|n| n.cidr).collect()
+    // Two interfaces on one network (wired + wifi) are one CIDR to the user.
+    let mut cidrs: Vec<String> = subnet::detect().into_iter().map(|n| n.cidr).collect();
+    cidrs.sort();
+    cidrs.dedup();
+    cidrs
 }

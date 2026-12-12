@@ -7,16 +7,20 @@
 //! small and a manual picker doesn't need sub-second latency, so a periodic
 //! re-read is simpler and robust. Discovery, when on, is kept alive by *holding*
 //! the stream `bluer::Adapter::discover_devices` returns (its drop stops the
-//! scan) — we don't need to drain it; the next poll picks up new devices.
+//! scan). The stream is still drained — its events are discarded, the next poll
+//! picks up new devices — because its *end* is the only signal that BlueZ
+//! stopped discovering (adapter reset, suspend/resume), and an unread stream
+//! queues events without bound.
 
-use std::any::Any;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bluer::UuidExt;
+use futures_core::Stream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
@@ -94,14 +98,14 @@ pub fn spawn() -> Engine {
                 .enable_all()
                 .build()
             else {
-                let _ = fact_tx.send(Fact::Error("could not start tokio runtime".into()));
+                let _ = fact_tx.send(Fact::Fatal("could not start tokio runtime".into()));
                 return;
             };
             rt.block_on(async move {
                 if let Err(e) = run(&fact_tx, cmd_rx).await {
                     // `{e:#}` keeps the cause chain (the BlueZ error), not just the
                     // outer context.
-                    let _ = fact_tx.send(Fact::Error(format!("{e:#}")));
+                    let _ = fact_tx.send(Fact::Fatal(format!("{e:#}")));
                 }
             });
         })
@@ -142,9 +146,8 @@ async fn run(fact_tx: &UnboundedSender<Fact>, mut cmd_rx: UnboundedReceiver<Cmd>
         .context("register pairing agent")?;
 
     // Discovery is always on while the picker is open (no user-facing toggle).
-    // Holding the stream keeps it alive; dropping it stops it. We never poll it
-    // — the periodic snapshot picks up whatever discovery surfaces.
-    let mut discovery: Option<Box<dyn Any>> = start_discovery(&adapter).await;
+    // Holding the stream keeps it alive; dropping it stops it.
+    let mut discovery: Option<Discovery> = start_discovery(&adapter).await;
     // Count of in-flight connect/pair/… actions. Discovery is paused while any
     // is running — concurrent discovery makes connecting/pairing flaky — and
     // resumes (next tick) once the count hits zero. The user never manages it.
@@ -201,6 +204,14 @@ async fn run(fact_tx: &UnboundedSender<Fact>, mut cmd_rx: UnboundedReceiver<Cmd>
                     }
                 }
             },
+            // Drain discovery events (the snapshot poll is what reads devices).
+            // The stream ending means BlueZ stopped discovering behind our
+            // back: clear it so the next tick starts a fresh session.
+            ended = discovery_ended(&mut discovery) => {
+                if ended {
+                    discovery = None;
+                }
+            }
             _ = ticker.tick() => {
                 // Resume discovery once nothing is acting on the adapter.
                 if discovery.is_none() && inflight.load(Ordering::SeqCst) == 0 {
@@ -221,13 +232,29 @@ async fn run(fact_tx: &UnboundedSender<Fact>, mut cmd_rx: UnboundedReceiver<Cmd>
 /// Begin a discovery session; the returned guard keeps it running until
 /// dropped. `None` (logged) if BlueZ refuses — the picker still shows known
 /// devices, just won't surface new ones until the next attempt.
-async fn start_discovery(adapter: &bluer::Adapter) -> Option<Box<dyn Any>> {
+async fn start_discovery(adapter: &bluer::Adapter) -> Option<Discovery> {
     match adapter.discover_devices().await {
-        Ok(stream) => Some(Box::new(stream)),
+        Ok(stream) => Some(Box::pin(stream)),
         Err(e) => {
             warn!(error = %e, "start discovery");
             None
         }
+    }
+}
+
+/// A running discovery session: the event stream whose lifetime *is* the scan.
+type Discovery = Pin<Box<dyn Stream<Item = bluer::AdapterEvent>>>;
+
+/// Consume one discovery event. Resolves `true` when the stream has ended,
+/// `false` after an ordinary event; never resolves while discovery is off, so
+/// it is inert as a `select!` arm then. Cancel-safe: an event is only taken
+/// inside a completed poll.
+async fn discovery_ended(discovery: &mut Option<Discovery>) -> bool {
+    match discovery {
+        Some(stream) => std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+            .await
+            .is_none(),
+        None => std::future::pending().await,
     }
 }
 

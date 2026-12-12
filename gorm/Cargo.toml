@@ -21,3 +21,4 @@ crossterm.workspace = true
 nucleo-matcher.workspace = true
 mac_oui.workspace = true
 bluer.workspace = true
+futures-core.workspace = true

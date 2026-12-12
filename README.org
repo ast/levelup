@@ -60,6 +60,8 @@ Actions on the selected device:
 
 Nothing is persisted: every launch rediscovers the network from scratch.
 
+On a network larger than a /22, heimdall sweeps a 1024-address window around your own address rather than the whole range, and marks the network =(partial)= in the status line.
+
 *Rootless caveat:* a device that ignores TCP, advertises nothing on mDNS/SSDP, and isn't in the ARP cache won't appear — that's the price of running without raw sockets.
 
 * gorm

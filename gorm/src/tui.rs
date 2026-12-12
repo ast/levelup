@@ -23,6 +23,7 @@ use ratatui::layout::{Constraint, Direction, Layout as LayoutWidget, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TableRow, Table, TableState};
+use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::config::{self, Config};
 use crate::device::{BtDevice, Cmd, Fact, Prompt, PromptKind};
@@ -53,6 +54,10 @@ struct State {
     results: Vec<BtDevice>,
     table_state: TableState,
     status: Option<(String, Instant)>,
+    /// Set once the engine has stopped for good. Unlike `status` it never
+    /// fades: with no engine the list is empty and no action can work, and the
+    /// user needs to know why for as long as the picker is open.
+    fatal: Option<String>,
     /// A pending pairing-agent prompt (passkey confirm/entry), shown in the
     /// status line; `prompt_input` accumulates typed passkey/PIN digits.
     prompt: Option<Prompt>,
@@ -99,6 +104,7 @@ fn run_loop(
         results: Vec::new(),
         table_state: TableState::default(),
         status: None,
+        fatal: None,
         prompt: None,
         prompt_input: String::new(),
         prompt_at: Instant::now(),
@@ -108,8 +114,17 @@ fn run_loop(
     };
 
     loop {
-        while let Ok(fact) = state.engine.facts.try_recv() {
-            state.apply(fact);
+        loop {
+            match state.engine.facts.try_recv() {
+                Ok(fact) => state.apply(fact),
+                Err(TryRecvError::Empty) => break,
+                // The engine thread is gone. It normally says why first
+                // (`Fact::Fatal`); if it died without a word, say so ourselves.
+                Err(TryRecvError::Disconnected) => {
+                    state.engine_stopped();
+                    break;
+                }
+            }
         }
         state.refresh();
 
@@ -197,6 +212,20 @@ impl State {
                 }
             }
             Fact::Error(e) => self.set_status(e),
+            Fact::Fatal(e) => {
+                self.fatal = Some(e);
+                self.bluez.clear();
+                self.clear_prompt();
+            }
+        }
+    }
+
+    /// The engine is gone; record it unless a more specific reason is known.
+    fn engine_stopped(&mut self) {
+        if self.fatal.is_none() {
+            self.fatal = Some("Bluetooth engine stopped unexpectedly".into());
+            self.bluez.clear();
+            self.clear_prompt();
         }
     }
 
@@ -243,7 +272,11 @@ impl State {
     /// Send a command to the engine and show an optimistic status message; the
     /// engine's `ActionResult` (and the next snapshot) confirm the outcome.
     fn dispatch(&mut self, cmd: Cmd, status: String) {
-        let _ = self.engine.cmds.send(cmd);
+        // A failed send means the engine is gone: don't claim "connecting…".
+        if self.engine.cmds.send(cmd).is_err() {
+            self.engine_stopped();
+            return;
+        }
         self.set_status(status);
     }
 
@@ -547,8 +580,17 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
     let warn = Style::default().fg(cfg.colors.warn_fg.to_ratatui());
     let dim = Style::default().fg(cfg.colors.status_fg.to_ratatui());
 
-    // Priority: pairing prompt > unpair meter > recent action message > toolbar.
-    let line = if let Some(p) = &state.prompt {
+    // Priority: fatal engine error > pairing prompt > unpair meter > recent
+    // action message > toolbar.
+    let line = if let Some(msg) = &state.fatal {
+        Line::from(Span::styled(
+            format!(
+                " Bluetooth unavailable: {} · Esc to quit",
+                sanitize_display(msg)
+            ),
+            warn.add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(p) = &state.prompt {
         // The pairing request, surfaced inline at the locus of attention — not
         // a modal that covers the list. A device-name prefix when we know it.
         let who = state.bluez.get(&p.address).and_then(|d| d.name.clone());

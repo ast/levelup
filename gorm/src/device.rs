@@ -182,6 +182,9 @@ pub enum Fact {
     PromptClosed(u64),
     /// Something went wrong (shown in the status line).
     Error(String),
+    /// The engine cannot run (no bluetoothd, no adapter, …) and has stopped.
+    /// Shown until the picker is closed — nothing will work until then.
+    Fatal(String),
 }
 
 /// TUI → engine.
