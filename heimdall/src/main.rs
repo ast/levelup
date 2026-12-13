@@ -14,6 +14,7 @@ mod tui;
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use levelup_core::completions::Shell as CompletionShell;
+use levelup_core::sanitize_display;
 
 /// `"<pkgver> (<git-commit>)"` — the git commit is embedded by `build.rs`.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_COMMIT"), ")");
@@ -85,9 +86,11 @@ fn run_scan() -> Result<()> {
             "{:<15} {:<17} {:<22} {:<22} {}",
             d.ip,
             d.mac.as_deref().unwrap_or("-"),
-            clip(d.vendor_label().as_ref(), 22),
-            clip(d.hostname.as_deref().unwrap_or("-"), 22),
-            d.services.join(","),
+            clip(&sanitize_display(d.vendor_label().as_ref()), 22),
+            // Hostnames and service names come off the network (mDNS/SSDP):
+            // they must not be able to drive the terminal.
+            clip(&sanitize_display(d.hostname.as_deref().unwrap_or("-")), 22),
+            sanitize_display(&d.services.join(",")),
         );
     }
     eprintln!("{} device(s) online", devices.len());

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::net::Ipv4Addr;
+use std::time::Instant;
 
 use crate::mac;
 
@@ -9,6 +10,10 @@ use crate::mac;
 /// Fields are optional — each source fills what it knows; the TUI merges by IP.
 #[derive(Debug, Clone)]
 pub struct Seen {
+    /// When the observation was made — not when the TUI got round to reading
+    /// it. The picker stops draining while ssh has the terminal, and stamping
+    /// at drain time would make every device look freshly seen afterwards.
+    pub at: Instant,
     pub ip: Ipv4Addr,
     pub mac: Option<String>,
     pub vendor: Option<String>,
@@ -23,7 +28,7 @@ pub struct Device {
     pub mac: Option<String>,
     /// Manufacturer from the MAC OUI.
     pub vendor: Option<String>,
-    /// Name from mDNS / reverse DNS.
+    /// Name from mDNS.
     pub hostname: Option<String>,
     /// Advertised service types (mDNS) / device descriptions (SSDP).
     pub services: Vec<String>,
@@ -84,10 +89,16 @@ impl Device {
         s
     }
 
-    /// Add a service label if non-empty and not already present.
+    /// Add a service label if non-empty and not already present. Capped:
+    /// labels come off the network, and one host must not be able to grow a
+    /// device without bound.
     pub fn add_service(&mut self, svc: &str) {
+        const MAX_SERVICES: usize = 32;
         let svc = svc.trim();
-        if !svc.is_empty() && !self.services.iter().any(|s| s == svc) {
+        if !svc.is_empty()
+            && self.services.len() < MAX_SERVICES
+            && !self.services.iter().any(|s| s == svc)
+        {
             self.services.push(svc.to_string());
         }
     }

@@ -42,19 +42,30 @@ pub async fn sweep(hosts: &[Ipv4Addr]) {
     while set.join_next().await.is_some() {}
 }
 
-/// Read `(ip, mac)` for every complete IPv4 entry in the kernel's ARP cache.
-pub fn read_arp_cache() -> Vec<(Ipv4Addr, String)> {
+/// One complete row of the kernel's ARP cache.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArpEntry {
+    pub ip: Ipv4Addr,
+    pub mac: String,
+    /// The interface the neighbour was resolved on, e.g. `wlan0`.
+    pub iface: String,
+}
+
+/// Every complete IPv4 entry in the kernel's ARP cache, on any interface.
+/// Callers must filter by interface: the table also holds neighbours on
+/// bridges and tunnels we never sweep, and nothing would ever expire those.
+pub fn read_arp_cache() -> Vec<ArpEntry> {
     let Ok(s) = std::fs::read_to_string("/proc/net/arp") else {
         return Vec::new();
     };
     s.lines().skip(1).filter_map(parse_arp_line).collect()
 }
 
-/// One `/proc/net/arp` row → `(ip, mac)` if it's a complete entry.
+/// One `/proc/net/arp` row → an [`ArpEntry`] if it's a complete entry.
 /// Columns: `IP  HWtype  Flags  HWaddr  Mask  Device`. Flags `0x2` = complete.
-fn parse_arp_line(line: &str) -> Option<(Ipv4Addr, String)> {
+fn parse_arp_line(line: &str) -> Option<ArpEntry> {
     let f: Vec<&str> = line.split_whitespace().collect();
-    if f.len() < 4 {
+    if f.len() < 6 {
         return None;
     }
     let ip: Ipv4Addr = f[0].parse().ok()?;
@@ -64,7 +75,11 @@ fn parse_arp_line(line: &str) -> Option<(Ipv4Addr, String)> {
     if flags & 0x2 == 0 || mac == "00:00:00:00:00:00" {
         return None;
     }
-    Some((ip, mac))
+    Some(ArpEntry {
+        ip,
+        mac,
+        iface: f[5].to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -77,7 +92,11 @@ mod tests {
             "192.168.1.1     0x1         0x2         aa:bb:cc:dd:ee:ff     *        wlan0";
         assert_eq!(
             parse_arp_line(complete),
-            Some((Ipv4Addr::new(192, 168, 1, 1), "aa:bb:cc:dd:ee:ff".into()))
+            Some(ArpEntry {
+                ip: Ipv4Addr::new(192, 168, 1, 1),
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                iface: "wlan0".into(),
+            })
         );
         // Flags 0x0 = incomplete → skipped.
         let incomplete =

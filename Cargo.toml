@@ -3,14 +3,8 @@ resolver = "3"
 members = [
     "levelup-core",
     "levelup-tui",
-    "hugin",
-    "munin",
-    "mimir",
-    "sleipnir",
-    "valkyrie",
     "heimdall",
     "gorm",
-    "bragi",
 ]
 
 [workspace.package]
@@ -20,40 +14,26 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-sd-notify = "0.4"
-rusqlite = { version = "0.32", features = ["bundled"] }
-uuid = { version = "1", features = ["v4", "v7"] }
 ratatui = "0.29"
 crossterm = "0.28"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 nucleo-matcher = "0.3"
-nom = "8"
-chrono-tz = "0.10"
-nix = "0.29"
-shlex = "1"
-ignore = "0.4"
-# Pure-Rust regex (fancy-regex) so there's no oniguruma C build; the embedded
-# syntax/theme dumps load lazily (~23ms once) and add ~200KB.
-syntect = { version = "5", default-features = false, features = ["default-fancy"] }
-# Network device discovery (heimdall): local interface enumeration + bundled OUI db.
+# Network device discovery (heimdall): local interface enumeration + mDNS.
+# mac_oui is the bundled OUI vendor db, used by both tools.
 if-addrs = "0.13"
 mac_oui = { version = "0.4", features = ["with-db"] }
 mdns-sd = "0.11"
 # Bluetooth device management (gorm): typed BlueZ binding over D-Bus. Links
 # libdbus via the `dbus` crate, so building needs `libdbus-1-dev` + pkg-config.
 bluer = { version = "0.17", features = ["bluetoothd"] }
-# Audio routing (bragi): official Rust bindings to libpipewire. Building needs
-# `libpipewire-0.3-dev` + libclang (bindgen).
-pipewire = "0.10"
-libspa = "0.10"
+# Only for the `Stream` trait, to poll bluer's discovery stream (already in the
+# tree via bluer).
+futures-core = "0.3"
 
 [profile.release]
 lto = "thin"

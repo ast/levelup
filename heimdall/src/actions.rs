@@ -1,9 +1,8 @@
-//! Acting on a selected device: copy to clipboard, open in a browser, and an
-//! on-demand TCP port scan. (ssh suspends the TUI and is driven from the run
+//! Acting on a selected device: open in a browser, and an on-demand TCP port
+//! scan. (ssh suspends the TUI and is driven from the run
 //! loop, which owns the terminal.) Everything here is rootless and only fires
 //! on an explicit keypress.
 
-use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -18,24 +17,6 @@ const COMMON_PORTS: &[u16] = &[
 ];
 const PORT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Copy `text` to the Wayland clipboard (`wl-copy`), falling back to `xclip`.
-/// Returns whether a clipboard helper was found.
-pub fn copy(text: &str) -> bool {
-    for (cmd, args) in [
-        ("wl-copy", &[][..]),
-        ("xclip", &["-selection", "clipboard"][..]),
-    ] {
-        if let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-            return true;
-        }
-    }
-    false
-}
-
 /// Open a URL in the default browser, detached.
 pub fn open_url(url: &str) {
     let _ = Command::new("xdg-open")
@@ -47,26 +28,41 @@ pub fn open_url(url: &str) {
 }
 
 /// Scan `ip`'s common ports concurrently on a background thread; send the open
-/// ones back over `tx` (the TUI drains it and updates the device).
-pub fn scan_ports(ip: Ipv4Addr, tx: Sender<(Ipv4Addr, Vec<u16>)>) {
-    thread::spawn(move || {
-        let found = Arc::new(Mutex::new(Vec::new()));
-        let mut handles = Vec::new();
-        for &port in COMMON_PORTS {
-            let found = found.clone();
-            handles.push(thread::spawn(move || {
-                if TcpStream::connect_timeout(&SocketAddr::from((ip, port)), PORT_TIMEOUT).is_ok() {
-                    found.lock().unwrap().push(port);
+/// ones back over `tx` (the TUI drains it and updates the device). A result is
+/// always sent once the scan thread has started, so the caller can track which
+/// scans are in flight. `Err` if the thread could not be started at all.
+///
+/// Uses `thread::Builder` throughout: plain `thread::spawn` panics when the
+/// OS refuses a thread, and this runs on the TUI thread.
+pub fn scan_ports(ip: Ipv4Addr, tx: Sender<(Ipv4Addr, Vec<u16>)>) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("heimdall-portscan".into())
+        .spawn(move || {
+            let found = Arc::new(Mutex::new(Vec::new()));
+            let mut handles = Vec::new();
+            for &port in COMMON_PORTS {
+                let found = found.clone();
+                let probe = thread::Builder::new().spawn(move || {
+                    if TcpStream::connect_timeout(&SocketAddr::from((ip, port)), PORT_TIMEOUT)
+                        .is_ok()
+                        && let Ok(mut found) = found.lock()
+                    {
+                        found.push(port);
+                    }
+                });
+                // Out of threads: skip this port rather than abort the scan.
+                if let Ok(handle) = probe {
+                    handles.push(handle);
                 }
-            }));
-        }
-        for h in handles {
-            let _ = h.join();
-        }
-        let mut ports = Arc::try_unwrap(found)
-            .map(|m| m.into_inner().unwrap_or_default())
-            .unwrap_or_default();
-        ports.sort_unstable();
-        let _ = tx.send((ip, ports));
-    });
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            let mut ports = Arc::try_unwrap(found)
+                .map(|m| m.into_inner().unwrap_or_default())
+                .unwrap_or_default();
+            ports.sort_unstable();
+            let _ = tx.send((ip, ports));
+        })
+        .map(|_| ())
 }

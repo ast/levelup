@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 levelup-core = { path = "../levelup-core" }
+nucleo-matcher.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true

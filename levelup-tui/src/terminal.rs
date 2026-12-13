@@ -2,11 +2,12 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::sync::Once;
 
 use anyhow::{Context, Result};
+use crossterm::cursor::Show;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -16,20 +17,52 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-/// Set up a full-screen picker rendered to `/dev/tty` (NOT stdout): the shell
-/// hooks capture the binary's stdout for the chosen result, so drawing the
-/// alternate screen to stdout would be swallowed into that capture. crossterm
-/// reads key events from `/dev/tty` too, so input is unaffected.
+fn open_tty() -> std::io::Result<File> {
+    File::options().read(true).write(true).open("/dev/tty")
+}
+
+/// Set up a full-screen picker rendered to `/dev/tty` (NOT stdout), so the
+/// alternate screen never lands on stdout and piped output (`scan`, `init`,
+/// `completions`) stays clean. crossterm reads key events from `/dev/tty` too.
+///
+/// Mouse capture is deliberately not enabled: no picker handles mouse events,
+/// and capturing them would take away the terminal's own text selection.
+///
+/// The first call installs a panic hook that tears the terminal down before
+/// the panic message prints, so a panic can't strand the user in raw mode on
+/// the alternate screen.
 pub fn setup() -> Result<Terminal<CrosstermBackend<File>>> {
-    let mut tty = File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("open /dev/tty")?;
+    install_panic_hook();
+    let mut tty = open_tty().context("open /dev/tty")?;
     enable_raw_mode().context("enable raw mode")?;
-    execute!(tty, EnterAlternateScreen, EnableMouseCapture).context("enter alternate screen")?;
-    let _ = tty.flush();
-    Terminal::new(CrosstermBackend::new(tty)).context("create terminal")
+    let entered = execute!(tty, EnterAlternateScreen)
+        .context("enter alternate screen")
+        .and_then(|()| Terminal::new(CrosstermBackend::new(tty)).context("create terminal"));
+    if entered.is_err() {
+        emergency_restore();
+    }
+    entered
+}
+
+fn install_panic_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            emergency_restore();
+            previous(info);
+        }));
+    });
+}
+
+/// Best-effort teardown that needs no `Terminal` handle: used from the panic
+/// hook and when `setup` fails half-way. Popping the keyboard-enhancement
+/// stack is harmless when nothing was pushed.
+fn emergency_restore() {
+    let _ = disable_raw_mode();
+    if let Ok(mut tty) = open_tty() {
+        let _ = execute!(tty, PopKeyboardEnhancementFlags, LeaveAlternateScreen, Show);
+    }
 }
 
 /// Negotiate the Kitty keyboard protocol so held keys report real
@@ -62,16 +95,12 @@ pub fn disable_keyboard_enhancement<W: Write>(
     }
 }
 
-/// Tear the alternate screen down and restore the cursor. Generic over the
-/// backend's writer, so it restores a stdout-backed terminal too.
+/// Tear the alternate screen down and restore the cursor. Every step runs even
+/// if an earlier one fails; the first error is returned.
 pub fn restore<W: Write>(term: &mut Terminal<CrosstermBackend<W>>) -> Result<()> {
-    disable_raw_mode().context("disable raw mode")?;
-    execute!(
-        term.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .context("leave alternate screen")?;
-    term.show_cursor().context("show cursor")?;
-    Ok(())
+    let raw = disable_raw_mode().context("disable raw mode");
+    let screen =
+        execute!(term.backend_mut(), LeaveAlternateScreen).context("leave alternate screen");
+    let cursor = term.show_cursor().context("show cursor");
+    raw.and(screen).and(cursor)
 }

@@ -1,6 +1,6 @@
 //! Shared config primitives: the named-ANSI colour palette, the layout enum,
 //! and a generic loader. Each tool keeps its own `Config`/`Colors` struct
-//! (fields differ — sort, dir_fg/file_fg, warn_fg, preview) but reuses these.
+//! (their fields may differ) but reuses these.
 
 use std::path::PathBuf;
 
@@ -9,16 +9,15 @@ use serde::de::DeserializeOwned;
 use tracing::warn;
 
 /// Where the prompt sits: `"bottom"` (fzf-style) or `"top"`.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     Bottom,
     Top,
 }
 
-/// A subset of ANSI colour names. Hex / 24-bit can be added later without
-/// breaking existing configs (palettes are not `deny_unknown_fields`).
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// A subset of ANSI colour names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorName {
     Black,
@@ -64,25 +63,34 @@ impl ColorName {
 }
 
 /// Load a tool's config from `path` (usually `levelup_core::xdg::config_file`).
-/// Missing file → defaults; bad TOML → warn and defaults. We never refuse to
-/// open the picker over a config error.
-pub fn load_or_default<T: Default + DeserializeOwned>(path: Option<PathBuf>) -> T {
+/// Missing file → defaults; unreadable file or bad TOML → defaults plus a
+/// one-line problem description. We never refuse to open the picker over a
+/// config error — but the picker shows the message, because a typo that
+/// silently resets every setting is baffling. (A `tracing` warning is logged
+/// too, though under a picker no subscriber is installed to print it.)
+pub fn load<T: Default + DeserializeOwned>(path: Option<PathBuf>) -> (T, Option<String>) {
     let Some(path) = path else {
-        return T::default();
+        return (T::default(), None);
     };
     let raw = match std::fs::read_to_string(&path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (T::default(), None),
         Err(e) => {
             warn!(error = %e, path = %path.display(), "config read failed; using defaults");
-            return T::default();
+            return (T::default(), Some(problem(&path, &e.to_string())));
         }
     };
     match toml::from_str(&raw) {
-        Ok(c) => c,
+        Ok(c) => (c, None),
         Err(e) => {
             warn!(error = %e, path = %path.display(), "config parse failed; using defaults");
-            T::default()
+            // toml's `message()` is the one-line cause, without the multi-line
+            // source excerpt its `Display` adds.
+            (T::default(), Some(problem(&path, e.message())))
         }
     }
+}
+
+fn problem(path: &std::path::Path, cause: &str) -> String {
+    format!("config ignored ({}): {cause}", path.display())
 }

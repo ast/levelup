@@ -1,5 +1,5 @@
 {
-  description = "levelup -- Wayland/Linux desktop tools (hugin, munin, mimir, sleipnir, valkyrie, heimdall, gorm, bragi)";
+  description = "levelup -- Linux desktop device pickers (heimdall, gorm)";
 
   inputs = {
     # Same channel as the NixOS flake that consumes this. When consumed from
@@ -13,8 +13,7 @@
     let
       # x86_64-linux only. Everything here is portable Linux and adding
       # "aarch64-linux" would be a one-word change, but nothing has ever built
-      # it, so it is not promised. Darwin is out on the merits: Wayland, BlueZ,
-      # PipeWire, /proc.
+      # it, so it is not promised. Darwin is out on the merits: BlueZ, /proc.
       systems = [ "x86_64-linux" ];
 
       # flake-utils would buy exactly this one line, at the price of an extra
@@ -45,7 +44,7 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           # Deliberately the same native deps as nix/package.nix. A dev shell
-          # that cannot build bragi or gorm is worse than none: it fails at the
+          # that cannot build gorm is worse than none: it fails at the
           # end of a long compile instead of at entry.
           nativeBuildInputs = [
             pkgs.rustc
@@ -55,12 +54,10 @@
             pkgs.rust-analyzer
             pkgs.just # the justfile is the day-to-day entry point
             pkgs.pkg-config
-            pkgs.rustPlatform.bindgenHook
           ];
 
           buildInputs = [
             pkgs.dbus
-            pkgs.pipewire
           ];
 
           # `nix develop` prepends to PATH, so this toolchain shadows the one

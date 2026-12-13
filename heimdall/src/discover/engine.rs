@@ -5,10 +5,10 @@
 
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::device::Seen;
-use crate::discover::{arp, mdns, oui, ssdp, subnet};
+use crate::discover::{self, mdns, oui, ssdp, subnet};
 
 /// Re-sweep ARP this often (also the liveness heartbeat — a device re-seen here
 /// refreshes its last-seen).
@@ -37,12 +37,12 @@ pub fn spawn() -> Engine {
             let vendors = oui::Vendors::load();
             rt.block_on(async {
                 loop {
-                    for net in &subnet::detect() {
-                        arp::sweep(&net.hosts).await;
-                    }
-                    for (ip, mac) in arp::read_arp_cache() {
+                    // Re-detect each cycle so a network change is picked up.
+                    let nets = subnet::detect();
+                    for (ip, mac) in discover::sweep_and_read(&nets).await {
                         let vendor = vendors.as_ref().and_then(|v| v.lookup(&mac));
                         let seen = Seen {
+                            at: Instant::now(),
                             ip,
                             mac: Some(mac),
                             vendor,
@@ -70,8 +70,15 @@ pub fn spawn() -> Engine {
         let tx = tx.clone();
         thread::spawn(move || {
             loop {
+                let nets = subnet::detect();
                 for hit in ssdp::collect(Duration::from_secs(2)) {
+                    // Anyone can send a datagram to our socket; only list
+                    // responders that are actually on a local network.
+                    if !discover::on_local_net(&nets, hit.ip) {
+                        continue;
+                    }
                     let seen = Seen {
+                        at: Instant::now(),
                         ip: hit.ip,
                         mac: None,
                         vendor: None,

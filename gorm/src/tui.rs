@@ -1,11 +1,11 @@
 //! The live Bluetooth picker. Same shape as heimdall's device picker (event
-//! loop, readline query keymap, fzf-style list, horizontal detail strip), over
-//! gorm's BlueZ engine. The engine streams full snapshots; the TUI merges them
-//! with cache-seeded devices and ranks presence-first — connected and in-range
-//! devices float to the top, known-but-silent ones render dimmed.
+//! loop, shared Emacs query keymap, fzf-style list, horizontal detail strip), over
+//! gorm's BlueZ engine. The engine streams full snapshots; the TUI replaces its
+//! view wholesale and ranks presence-first — connected and in-range devices
+//! float to the top.
 //!
-//! Actions: Enter connect/disconnect, Ctrl-T trust, Alt-B block, Alt-P pair,
-//! hold Alt-U forget. Pairing passkeys/confirmations surface inline in the
+//! Actions: RET connect/disconnect, C-M-p pair, C-M-t trust, C-M-b block,
+//! hold C-M-u forget. Pairing passkeys/confirmations surface inline in the
 //! status line (not a modal) — answered with Enter/Esc, the Raskin way.
 
 use std::cmp::Ordering;
@@ -16,30 +16,33 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use levelup_core::{fuzzy, sanitize_display};
-use levelup_tui::{editing, terminal};
+use levelup_tui::highlight::highlight_cell;
+use levelup_tui::query::{self, Motion, QueryLine};
+use levelup_tui::terminal;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout as LayoutWidget, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row as TableRow, Table, TableState};
+use tokio::sync::mpsc::error::TryRecvError;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Layout};
 use crate::device::{BtDevice, Cmd, Fact, Prompt, PromptKind};
 use crate::engine::{self, Engine};
+use crate::hold::Hold;
 
 const TICK: Duration = Duration::from_millis(50);
 const STATUS_LINGER: Duration = Duration::from_secs(4);
-/// How long Alt-U must be held before unpair (forget) fires.
-const UNPAIR_HOLD: Duration = Duration::from_millis(650);
-/// Fallback only (terminals without key-release events): if no Alt-U repeat
-/// arrives within this gap, assume the key was released → disarm. When the
-/// Kitty keyboard protocol is active we use real release events instead.
-const UNPAIR_RELEASE_GAP: Duration = Duration::from_millis(200);
+/// Rows moved by a page motion (`C-v` / `M-v`).
+const PAGE: usize = 10;
+/// A freshly-shown pairing prompt ignores *accepting* keys for this long, so an
+/// Enter already on its way (a double-tap on connect, a `y` being typed into
+/// the query) can't confirm a passkey nobody has read. C-g / Esc reject at once.
+const PROMPT_GRACE: Duration = Duration::from_millis(600);
 
 struct State {
-    query: String,
-    cursor: usize,
+    query: QueryLine,
     engine: Engine,
     /// Devices BlueZ currently knows — replaced wholesale on each snapshot.
     /// This is the *only* source of truth; gorm keeps no shadow state.
@@ -49,27 +52,34 @@ struct State {
     results: Vec<BtDevice>,
     table_state: TableState,
     status: Option<(String, Instant)>,
+    /// Set once the engine has stopped for good. Unlike `status` it never
+    /// fades: with no engine the list is empty and no action can work, and the
+    /// user needs to know why for as long as the picker is open.
+    fatal: Option<String>,
     /// A pending pairing-agent prompt (passkey confirm/entry), shown in the
     /// status line; `prompt_input` accumulates typed passkey/PIN digits.
     prompt: Option<Prompt>,
     prompt_input: String,
-    /// `Some(started_at)` while Alt-U is held; drives the unpair meter.
-    unpair_arm: Option<Instant>,
-    unpair_last: Instant,
-    /// Latched after a forget fires; blocks re-arming until the key is released,
-    /// so holding past the meter can't unpair a second device.
-    unpair_consumed: bool,
+    /// When the pending prompt appeared (see [`PROMPT_GRACE`]).
+    prompt_at: Instant,
+    /// The hold-C-M-u-to-forget gesture (see `hold.rs` for its guarantees).
+    unpair: Hold,
+    /// `cfg.limit`: the most rows `results` will hold.
+    limit: usize,
+    /// Set when `bluez` or the query changed, so `refresh` (clone, score,
+    /// sort) runs only then rather than on every tick.
+    dirty: bool,
 }
 
 pub fn run() -> Result<()> {
-    let cfg = config::load_or_default();
+    let (cfg, config_problem) = config::load();
     let engine = engine::spawn();
     let mut term = terminal::setup()?;
-    // Negotiate the Kitty keyboard protocol so held keys report real release
-    // events (a steady, jitter-free hold meter). Best-effort: false on terminals
-    // that don't support it, where we fall back to the repeat-timeout heuristic.
+    // Negotiate the Kitty keyboard protocol so a held key reports a real
+    // release event, ending the hold-to-forget gesture instantly. Best-effort:
+    // without it the gesture notices release from the gap in key repeats.
     let kbd_enhanced = terminal::enable_keyboard_enhancement(&mut term);
-    let result = run_loop(&mut term, engine, &cfg, kbd_enhanced);
+    let result = run_loop(&mut term, engine, &cfg, config_problem);
     terminal::disable_keyboard_enhancement(&mut term, kbd_enhanced);
     terminal::restore(&mut term).ok();
     result
@@ -79,57 +89,62 @@ fn run_loop(
     term: &mut Terminal<CrosstermBackend<File>>,
     engine: Engine,
     cfg: &Config,
-    kbd_enhanced: bool,
+    config_problem: Option<String>,
 ) -> Result<()> {
     let mut state = State {
-        query: String::new(),
-        cursor: 0,
+        query: QueryLine::new(),
         engine,
         bluez: BTreeMap::new(),
         adapter_name: String::new(),
         show_detail: cfg.preview,
         results: Vec::new(),
         table_state: TableState::default(),
-        status: None,
+        status: config_problem.map(|msg| (msg, Instant::now())),
+        fatal: None,
         prompt: None,
         prompt_input: String::new(),
-        unpair_arm: None,
-        unpair_last: Instant::now(),
-        unpair_consumed: false,
+        prompt_at: Instant::now(),
+        unpair: Hold::new(Instant::now()),
+        limit: cfg.limit,
+        dirty: true,
     };
 
     loop {
-        while let Ok(fact) = state.engine.facts.try_recv() {
-            state.apply(fact);
+        loop {
+            match state.engine.facts.try_recv() {
+                Ok(fact) => {
+                    state.apply(fact);
+                    state.dirty = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                // The engine thread is gone. It normally says why first
+                // (`Fact::Fatal`); if it died without a word, say so ourselves.
+                Err(TryRecvError::Disconnected) => {
+                    state.engine_stopped();
+                    state.dirty = true;
+                    break;
+                }
+            }
         }
-        state.refresh();
+        if std::mem::take(&mut state.dirty) {
+            state.refresh();
+        }
 
         term.draw(|f| render(f, &mut state, cfg))?;
 
         if event::poll(TICK)?
             && let Event::Key(key) = event::read()?
-            && handle_key(key, &mut state, kbd_enhanced)
+            && handle_key(key, &mut state)
         {
             return Ok(());
         }
 
-        let now = Instant::now();
-        // Fallback release detection (no Kitty protocol): a gap in key repeats
-        // means the key was let go → disarm and clear the post-fire latch.
-        if !kbd_enhanced && now.duration_since(state.unpair_last) > UNPAIR_RELEASE_GAP {
-            state.unpair_arm = None;
-            state.unpair_consumed = false;
-        }
-        // Fire once Alt-U has been held long enough; latch so holding on can't
-        // forget a second device.
-        if let Some(start) = state.unpair_arm
-            && now.duration_since(start) >= UNPAIR_HOLD
-        {
-            state.unpair_arm = None;
-            state.unpair_consumed = true;
-            if let Some((addr, name, _, _, _)) = state.selected_info() {
-                state.dispatch(Cmd::Unpair(addr), format!("forgetting {name}…"));
-            }
+        // Advance the hold-to-forget gesture; it yields the address to forget
+        // at most once per hold, and only ever the device it was armed on.
+        let selected = state.selected_addr();
+        if let Some(addr) = state.unpair.tick(Instant::now(), selected.as_deref()) {
+            let name = state.display_name(&addr);
+            state.dispatch(Cmd::Unpair(addr), format!("forgetting {name}…"));
         }
     }
 }
@@ -146,16 +161,12 @@ impl State {
                 verb,
                 error,
             } => {
-                // If this resolves the device we're prompting to pair (e.g. it
-                // failed/timed out without an answer), dismiss the now-dead
-                // prompt — but leave an unrelated device's prompt alone.
-                if self.prompt.as_ref().is_some_and(|p| p.address == address) {
-                    self.clear_prompt();
-                }
+                // A prompt is dismissed by its own `PromptClosed`, not here: an
+                // unrelated action finishing for the same device must not hide
+                // a live prompt.
                 let name = self
-                    .results
-                    .iter()
-                    .find(|d| d.address == address)
+                    .bluez
+                    .get(&address)
                     .and_then(|d| d.name.clone())
                     .unwrap_or(address);
                 match error {
@@ -171,10 +182,41 @@ impl State {
                 } else {
                     self.prompt_input.clear();
                     self.prompt = Some(p);
+                    self.prompt_at = Instant::now();
+                }
+            }
+            // BlueZ cancelled the request (or it timed out): take the prompt
+            // down so it can't sit there swallowing keys for a dead request.
+            Fact::PromptClosed(id) => {
+                if self.prompt.as_ref().is_some_and(|p| p.id == id) {
+                    self.clear_prompt();
+                    self.set_status("pairing request ended".into());
                 }
             }
             Fact::Error(e) => self.set_status(e),
+            Fact::Fatal(e) => {
+                self.fatal = Some(e);
+                self.bluez.clear();
+                self.clear_prompt();
+            }
         }
+    }
+
+    /// The engine is gone; record it unless a more specific reason is known.
+    fn engine_stopped(&mut self) {
+        if self.fatal.is_none() {
+            self.fatal = Some("Bluetooth engine stopped unexpectedly".into());
+            self.bluez.clear();
+            self.clear_prompt();
+        }
+    }
+
+    /// A device's name for status messages, falling back to its address.
+    fn display_name(&self, address: &str) -> String {
+        self.bluez
+            .get(address)
+            .and_then(|d| d.name.clone())
+            .unwrap_or_else(|| address.to_string())
     }
 
     fn clear_prompt(&mut self) {
@@ -184,7 +226,9 @@ impl State {
 
     /// Answer the pending prompt: `None` rejects, `Some(text)` accepts.
     fn answer_prompt(&mut self, reply: Option<String>) {
-        let _ = self.engine.cmds.send(Cmd::AnswerPrompt(reply));
+        if let Some(p) = &self.prompt {
+            let _ = self.engine.cmds.send(Cmd::AnswerPrompt(p.id, reply));
+        }
         self.clear_prompt();
     }
 
@@ -218,19 +262,17 @@ impl State {
     /// Send a command to the engine and show an optimistic status message; the
     /// engine's `ActionResult` (and the next snapshot) confirm the outcome.
     fn dispatch(&mut self, cmd: Cmd, status: String) {
-        let _ = self.engine.cmds.send(cmd);
+        // A failed send means the engine is gone: don't claim "connecting…".
+        if self.engine.cmds.send(cmd).is_err() {
+            self.engine_stopped();
+            return;
+        }
         self.set_status(status);
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        if self.results.is_empty() {
-            self.table_state.select(None);
-            return;
-        }
-        let len = self.results.len() as isize;
-        let cur = self.table_state.selected().unwrap_or(0) as isize;
-        self.table_state
-            .select(Some((cur + delta).clamp(0, len - 1) as usize));
+    fn move_selection(&mut self, motion: Motion) {
+        let next = motion.apply(self.table_state.selected(), self.results.len(), PAGE);
+        self.table_state.select(next);
     }
 
     fn set_status(&mut self, msg: String) {
@@ -242,7 +284,7 @@ impl State {
     /// address across the churn.
     fn refresh(&mut self) {
         let keep = self.selected_addr();
-        let q = self.query.trim();
+        let q = self.query.text().trim();
 
         let devices: Vec<BtDevice> = self.bluez.values().cloned().collect();
 
@@ -266,6 +308,7 @@ impl State {
         if q.is_empty() {
             rows.sort_by(rank_cmp);
         }
+        rows.truncate(self.limit);
         self.results = rows;
 
         let idx = keep
@@ -299,7 +342,9 @@ fn rank_tier(d: &BtDevice) -> u8 {
 fn rank_cmp(a: &BtDevice, b: &BtDevice) -> Ordering {
     rank_tier(a)
         .cmp(&rank_tier(b))
-        .then(b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
+        // By the signal *bars* shown, not raw dBm: RSSI jitters by a few dB on
+        // every poll, and sorting on it reshuffled the rows each second.
+        .then(b.rssi.map(signal_bars).cmp(&a.rssi.map(signal_bars)))
         .then_with(|| {
             a.name
                 .as_deref()
@@ -308,18 +353,38 @@ fn rank_cmp(a: &BtDevice, b: &BtDevice) -> Ordering {
         })
 }
 
+/// Key bindings. Editing and navigation are the shared Emacs set (see
+/// `levelup_tui::query`); what's here is gorm's own:
+///
+/// | Key | Action |
+/// |---|---|
+/// | `RET` | connect / disconnect |
+/// | `M-w` | copy the address (then `C-y` yanks it into the query) |
+/// | `C-M-p` | pair |
+/// | `C-M-t` | toggle trusted |
+/// | `C-M-b` | toggle blocked |
+/// | hold `C-M-u` | forget (unpair) |
+/// | `C-M-d` | show/hide the detail strip |
+/// | `C-g`, `Esc`, `C-c`, `C-d` on an empty query | quit |
+///
+/// Device actions are Ctrl+Alt chords so that every plain `C-` and `M-` key
+/// keeps its Emacs meaning in the query. While a pairing prompt is up, `RET`
+/// answers it and `C-g` / `Esc` reject it.
+///
 /// Returns `true` when the picker should quit.
-fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
+fn handle_key(key: KeyEvent, state: &mut State) -> bool {
+    // Any key may edit the query or act on the data: recompute the view.
+    state.dirty = true;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let (c_only, m_only, c_m) = (ctrl && !alt, alt && !ctrl, ctrl && alt);
 
     // Key-release events (only delivered under the Kitty protocol) end a hold
     // gesture immediately — the Canon Cat's key-up. We match the bare key code
     // (ignoring modifiers) since the user may lift Alt before U.
     if key.kind == KeyEventKind::Release {
         if matches!(key.code, KeyCode::Char('u')) {
-            state.unpair_arm = None;
-            state.unpair_consumed = false;
+            state.unpair.release();
         }
         return false;
     }
@@ -330,6 +395,16 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
     // safely rejects, so you can never get stuck. Everything else is ignored
     // while it's up.
     if let Some(kind) = state.prompt.as_ref().map(|p| p.kind) {
+        // Esc always rejects immediately; anything that could *accept* waits
+        // out the grace period.
+        // C-g is Emacs' cancel: it rejects any prompt, exactly like Esc.
+        if key.code == KeyCode::Esc || (c_only && key.code == KeyCode::Char('g')) {
+            state.answer_prompt(None);
+            return false;
+        }
+        if state.prompt_at.elapsed() < PROMPT_GRACE {
+            return false;
+        }
         match kind {
             PromptKind::Confirm => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => state.answer_prompt(Some(String::new())),
@@ -349,7 +424,7 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
                 _ => {}
             },
             PromptKind::Pin => match key.code {
-                KeyCode::Char(c) => state.prompt_input.push(c),
+                KeyCode::Char(c) if !ctrl && !alt => state.prompt_input.push(c),
                 KeyCode::Backspace => {
                     state.prompt_input.pop();
                 }
@@ -368,11 +443,11 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
     match key.code {
         // ---- quit -------------------------------------------------------
         KeyCode::Esc => return true,
-        KeyCode::Char('c') | KeyCode::Char('g') if ctrl => return true,
-        KeyCode::Char('d') if ctrl && state.query.is_empty() => return true,
+        KeyCode::Char('g' | 'c') if c_only => return true,
+        KeyCode::Char('d') if c_only && state.query.is_empty() => return true,
 
         // ---- device actions --------------------------------------------
-        // Enter → connect, or disconnect if already connected.
+        // RET → connect, or disconnect if already connected.
         KeyCode::Enter => {
             if let Some((addr, name, connected, _, _)) = state.selected_info() {
                 if connected {
@@ -382,8 +457,19 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
                 }
             }
         }
-        // Alt-P → pair (bond). Any passkey/confirmation appears in the status line.
-        KeyCode::Char('p') if alt => {
+        // M-w → copy the device address (Emacs' kill-ring-save).
+        KeyCode::Char('w') if m_only => {
+            if let Some(addr) = state.selected_addr() {
+                let msg = if state.query.copy(&addr) {
+                    format!("copied {addr}")
+                } else {
+                    "no clipboard helper (wl-copy/xclip)".to_string()
+                };
+                state.set_status(msg);
+            }
+        }
+        // C-M-p → pair (bond). Any passkey/confirmation appears in the status line.
+        KeyCode::Char('p') if c_m => {
             if let Some((addr, name, _, _, _)) = state.selected_info() {
                 state.dispatch(
                     Cmd::Pair(addr),
@@ -391,83 +477,40 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
                 );
             }
         }
-        // Hold Alt-U → unpair/forget. Arms on press; the loop fires once it's
+        // Hold C-M-u → unpair/forget. A press arms the gesture and each
+        // auto-repeat keeps it alive; the run loop fires it once it has been
         // held long enough. A single tap does nothing — forgetting a bond is
-        // destructive, so it needs a sustained gesture (no modal yes/no dialog;
-        // same feel as valkyrie's force-kill). `unpair_consumed` blocks re-arm
-        // after a fire until release. Without the Kitty protocol, auto-repeats
-        // re-confirm the hold (with the timeout heuristic doing release).
-        KeyCode::Char('u') if alt => {
-            let now = Instant::now();
-            if !state.unpair_consumed {
-                let rearm = state.unpair_arm.is_none()
-                    || (!kbd_enhanced
-                        && now.duration_since(state.unpair_last) > UNPAIR_RELEASE_GAP);
-                if rearm {
-                    state.unpair_arm = Some(now);
-                }
-            }
-            state.unpair_last = now;
+        // destructive, so it needs a sustained gesture (no modal yes/no
+        // dialog).
+        KeyCode::Char('u') if c_m => {
+            let target = state.selected_addr();
+            state.unpair.press(Instant::now(), target);
         }
-        // Ctrl-T → toggle trusted (auto-reconnect without asking).
-        KeyCode::Char('t') if ctrl => {
+        // C-M-t → toggle trusted (auto-reconnect without asking).
+        KeyCode::Char('t') if c_m => {
             if let Some((addr, name, _, trusted, _)) = state.selected_info() {
                 let verb = if trusted { "untrusting" } else { "trusting" };
                 state.dispatch(Cmd::SetTrusted(addr, !trusted), format!("{verb} {name}…"));
             }
         }
-        // Alt-B → toggle blocked (Ctrl-B is reserved for cursor-back).
-        KeyCode::Char('b') if alt => {
+        // C-M-b → toggle blocked.
+        KeyCode::Char('b') if c_m => {
             if let Some((addr, name, _, _, blocked)) = state.selected_info() {
                 let verb = if blocked { "unblocking" } else { "blocking" };
                 state.dispatch(Cmd::SetBlocked(addr, !blocked), format!("{verb} {name}…"));
             }
         }
+        // C-M-d → detail strip on/off.
+        KeyCode::Char('d') if c_m => state.show_detail = !state.show_detail,
 
-        // Ctrl-V → detail strip on/off.
-        KeyCode::Char('v') if ctrl => state.show_detail = !state.show_detail,
-
-        // ---- list navigation -------------------------------------------
-        KeyCode::Up => state.move_selection(-1),
-        KeyCode::Down => state.move_selection(1),
-        KeyCode::Char('p') if ctrl => state.move_selection(-1),
-        KeyCode::Char('n') if ctrl => state.move_selection(1),
-        KeyCode::PageUp => state.move_selection(-10),
-        KeyCode::PageDown => state.move_selection(10),
-
-        // ---- query editing (readline subset) ---------------------------
-        KeyCode::Left => state.cursor = editing::prev_offset(&state.query, state.cursor),
-        KeyCode::Right => state.cursor = editing::next_offset(&state.query, state.cursor),
-        KeyCode::Char('b') if ctrl => {
-            state.cursor = editing::prev_offset(&state.query, state.cursor)
+        // ---- everything else: shared navigation, then the query ---------
+        _ => {
+            if let Some(motion) = query::list_motion(key) {
+                state.move_selection(motion);
+            } else {
+                state.query.handle_key(key);
+            }
         }
-        KeyCode::Char('f') if ctrl => {
-            state.cursor = editing::next_offset(&state.query, state.cursor)
-        }
-        KeyCode::Char('a') if ctrl => state.cursor = 0,
-        KeyCode::Char('e') if ctrl => state.cursor = state.query.len(),
-        KeyCode::Home => state.cursor = 0,
-        KeyCode::End => state.cursor = state.query.len(),
-        KeyCode::Backspace => {
-            editing::delete_back(&mut state.query, &mut state.cursor);
-        }
-        KeyCode::Char('h') if ctrl => {
-            editing::delete_back(&mut state.query, &mut state.cursor);
-        }
-        KeyCode::Char('u') if ctrl => {
-            state.query.clear();
-            state.cursor = 0;
-        }
-        KeyCode::Char('w') if ctrl => {
-            editing::delete_word(&mut state.query, &mut state.cursor);
-        }
-
-        // ---- typed char → query ----------------------------------------
-        KeyCode::Char(c) if !ctrl && !alt => {
-            state.query.insert(state.cursor, c);
-            state.cursor += c.len_utf8();
-        }
-        _ => {}
     }
     false
 }
@@ -477,21 +520,37 @@ fn handle_key(key: KeyEvent, state: &mut State, kbd_enhanced: bool) -> bool {
 fn render(f: &mut ratatui::Frame<'_>, state: &mut State, cfg: &Config) {
     let area = f.area();
     let detail_h = if state.show_detail { 4 } else { 0 };
-    let chunks = LayoutWidget::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),           // list
-            Constraint::Length(detail_h), // detail strip
-            Constraint::Length(1),        // status / toolbar
-            Constraint::Length(1),        // search prompt
-        ])
-        .split(area);
-    render_list(f, state, cfg, chunks[0]);
+    // The list and its detail strip stay together; `layout` decides whether
+    // the status line and prompt sit below them (fzf-style) or above.
+    let (list, detail, status, prompt) = if cfg.layout == Layout::Bottom {
+        let c = LayoutWidget::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(detail_h),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        (c[0], c[1], c[2], c[3])
+    } else {
+        let c = LayoutWidget::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(detail_h),
+            ])
+            .split(area);
+        (c[2], c[3], c[1], c[0])
+    };
+    render_list(f, state, cfg, list);
     if detail_h > 0 {
-        render_detail(f, state, cfg, chunks[1]);
+        render_detail(f, state, cfg, detail);
     }
-    render_status(f, state, cfg, chunks[2]);
-    render_prompt(f, state, cfg, chunks[3]);
+    render_status(f, state, cfg, status);
+    render_prompt(f, state, cfg, prompt);
 }
 
 fn render_prompt(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: Rect) {
@@ -502,11 +561,11 @@ fn render_prompt(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
                 .fg(cfg.colors.prompt_fg.to_ratatui())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(state.query.clone()),
+        Span::raw(state.query.text().to_string()),
     ]);
     f.render_widget(Paragraph::new(line), area);
     if area.width > 0 {
-        let chars_before = state.query[..state.cursor].chars().count() as u16;
+        let chars_before = state.query.cursor_chars() as u16;
         let cursor_x = (area.x + 2).saturating_add(chars_before);
         let max_x = area.x.saturating_add(area.width).saturating_sub(1);
         f.set_cursor_position((cursor_x.min(max_x), area.y));
@@ -517,15 +576,20 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
     let warn = Style::default().fg(cfg.colors.warn_fg.to_ratatui());
     let dim = Style::default().fg(cfg.colors.status_fg.to_ratatui());
 
-    // Priority: pairing prompt > unpair meter > recent action message > toolbar.
-    let line = if let Some(p) = &state.prompt {
+    // Priority: fatal engine error > pairing prompt > unpair meter > recent
+    // action message > toolbar.
+    let line = if let Some(msg) = &state.fatal {
+        Line::from(Span::styled(
+            format!(
+                " Bluetooth unavailable: {} · C-g to quit",
+                sanitize_display(msg)
+            ),
+            warn.add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(p) = &state.prompt {
         // The pairing request, surfaced inline at the locus of attention — not
         // a modal that covers the list. A device-name prefix when we know it.
-        let who = state
-            .results
-            .iter()
-            .find(|d| d.address == p.address)
-            .and_then(|d| d.name.clone());
+        let who = state.bluez.get(&p.address).and_then(|d| d.name.clone());
         let mut spans = vec![Span::styled(" ", warn)];
         if matches!(p.kind, PromptKind::Passkey | PromptKind::Pin) {
             spans.push(Span::styled(format!("{} ", p.message), warn));
@@ -539,14 +603,10 @@ fn render_status(f: &mut ratatui::Frame<'_>, state: &State, cfg: &Config, area: 
             spans.push(Span::styled(format!("{prefix}{}", p.message), warn));
         }
         Line::from(spans)
-    } else if let Some(start) = state.unpair_arm {
-        let name = state
-            .selected()
-            .and_then(|d| d.name.clone())
-            .unwrap_or_else(|| "device".into());
-        let frac = start.elapsed().as_secs_f32() / UNPAIR_HOLD.as_secs_f32();
+    } else if let Some((addr, frac)) = state.unpair.progress(Instant::now()) {
+        let name = sanitize_display(&state.display_name(addr));
         Line::from(Span::styled(
-            format!(" hold M-u to forget {name}  {}", meter(frac)),
+            format!(" hold C-M-u to forget {name}  {}", meter(frac)),
             warn,
         ))
     } else if let Some((msg, at)) = &state.status {
@@ -569,7 +629,7 @@ fn toolbar(state: &State) -> String {
         &state.adapter_name
     };
     format!(
-        " {n} · {adapter} · Enter (dis)connect · M-p pair · hold M-u forget · ^T trust · M-b block · ^V detail · Esc",
+        " {n} · {adapter} · RET (dis)connect · M-w copy · C-M-p pair · C-M-t trust · C-M-b block · hold C-M-u forget · C-M-d detail · C-g quit",
         n = state.results.len(),
     )
 }
@@ -587,7 +647,7 @@ fn render_list(f: &mut ratatui::Frame<'_>, state: &mut State, cfg: &Config, area
         .fg(cfg.colors.match_fg.to_ratatui())
         .add_modifier(Modifier::BOLD);
 
-    let q = state.query.trim();
+    let q = state.query.text().trim();
     let pattern = (!q.is_empty()).then(|| fuzzy::pattern(q));
     let mut matcher = fuzzy::matcher();
 
@@ -670,66 +730,26 @@ fn state_cell(d: &BtDevice) -> String {
 
 /// A 4-cell signal gauge from RSSI (dBm). `·` when the device isn't currently
 /// advertising (out of range, or already connected so it's gone quiet).
-fn signal_cell(rssi: Option<i16>) -> String {
-    let Some(r) = rssi else {
-        return "·".to_string();
-    };
-    let bars = match r {
+/// RSSI (dBm) → 0–4 signal bars.
+fn signal_bars(rssi: i16) -> usize {
+    match rssi {
         x if x >= -50 => 4,
         x if x >= -65 => 3,
         x if x >= -78 => 2,
         x if x >= -90 => 1,
         _ => 0,
+    }
+}
+
+fn signal_cell(rssi: Option<i16>) -> String {
+    let Some(r) = rssi else {
+        return "·".to_string();
     };
+    let bars = signal_bars(r);
     let glyphs = ["▁", "▃", "▅", "▇"];
     (0..4)
         .map(|i| if i < bars { glyphs[i] } else { " " })
         .collect()
-}
-
-fn highlight_cell(
-    text: &str,
-    pattern: Option<&nucleo_matcher::pattern::Pattern>,
-    matcher: &mut nucleo_matcher::Matcher,
-    base: Style,
-    matched_style: Style,
-) -> Line<'static> {
-    let text = sanitize_display(text);
-    let Some(pattern) = pattern else {
-        return Line::from(Span::styled(text, base));
-    };
-    let mut buf = Vec::new();
-    let mut idx = Vec::new();
-    let hay = nucleo_matcher::Utf32Str::new(&text, &mut buf);
-    if pattern.indices(hay, matcher, &mut idx).is_none() {
-        return Line::from(Span::styled(text, base));
-    }
-    idx.sort_unstable();
-    idx.dedup();
-
-    let mut spans = Vec::new();
-    let mut run = String::new();
-    let mut run_match = false;
-    let mut it = idx.iter().copied().peekable();
-    for (i, c) in text.chars().enumerate() {
-        let is_match = it.peek() == Some(&(i as u32));
-        if is_match {
-            it.next();
-        }
-        if is_match != run_match && !run.is_empty() {
-            let style = if run_match { matched_style } else { base };
-            spans.push(Span::styled(std::mem::take(&mut run), style));
-        }
-        run_match = is_match;
-        run.push(c);
-    }
-    if !run.is_empty() {
-        spans.push(Span::styled(
-            run,
-            if run_match { matched_style } else { base },
-        ));
-    }
-    Line::from(spans)
 }
 
 /// Horizontal detail strip: everything gorm knows about the selected device.

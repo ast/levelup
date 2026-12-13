@@ -1,5 +1,5 @@
 //! SSDP / UPnP discovery (rootless, UDP multicast 1900) — finds routers, smart
-//! TVs, media servers and the like that advertise UPnP. Rolled in-tree (hugin's
+//! TVs, media servers and the like that advertise UPnP. Rolled in-tree (the
 //! keep-protocol-in-tree ethos): send an `M-SEARCH`, parse the HTTP-over-UDP
 //! responses for the device type.
 
@@ -31,6 +31,11 @@ pub fn collect(dur: Duration) -> Vec<SsdpHit> {
     while Instant::now() < deadline {
         if let Ok((n, SocketAddr::V4(src))) = sock.recv_from(&mut buf) {
             let text = String::from_utf8_lossy(&buf[..n]);
+            // Only a successful reply to our M-SEARCH counts; anything else
+            // that reaches this socket is noise or mischief.
+            if !is_search_response(&text) {
+                continue;
+            }
             out.push(SsdpHit {
                 ip: *src.ip(),
                 service: parse_label(&text),
@@ -39,6 +44,17 @@ pub fn collect(dur: Duration) -> Vec<SsdpHit> {
     }
     out
 }
+
+/// An M-SEARCH reply starts with an HTTP 200 status line.
+fn is_search_response(text: &str) -> bool {
+    text.lines()
+        .next()
+        .is_some_and(|l| l.starts_with("HTTP/1.") && l.split_whitespace().nth(1) == Some("200"))
+}
+
+/// Labels are shown in a table cell and fuzzy-matched every tick; a responder
+/// doesn't get to make them arbitrarily long.
+const MAX_LABEL_CHARS: usize = 64;
 
 /// Case-insensitive header value lookup.
 fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
@@ -50,15 +66,12 @@ fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 
 /// A friendly-ish label: prefer the `ST` device/service type, else `SERVER`.
 fn parse_label(text: &str) -> String {
-    if let Some(st) = header(text, "ST") {
-        let s = simplify_st(st);
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    header(text, "SERVER")
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "upnp".to_string())
+    let label = header(text, "ST")
+        .map(simplify_st)
+        .filter(|s| !s.is_empty())
+        .or_else(|| header(text, "SERVER").map(str::to_string))
+        .unwrap_or_else(|| "upnp".to_string());
+    label.chars().take(MAX_LABEL_CHARS).collect()
 }
 
 /// `urn:schemas-upnp-org:device:MediaServer:1` → `MediaServer`;
@@ -101,5 +114,23 @@ mod tests {
         let resp = "HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nSERVER: Linux UPnP/1.0\r\n\r\n";
         assert_eq!(header(resp, "st"), Some("upnp:rootdevice"));
         assert_eq!(header(resp, "server"), Some("Linux UPnP/1.0"));
+    }
+
+    #[test]
+    fn only_http_200_replies_are_accepted() {
+        assert!(is_search_response(
+            "HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n"
+        ));
+        assert!(!is_search_response(
+            "NOTIFY * HTTP/1.1\r\nNT: upnp:rootdevice\r\n"
+        ));
+        assert!(!is_search_response("HTTP/1.1 404 Not Found\r\n"));
+        assert!(!is_search_response("garbage"));
+    }
+
+    #[test]
+    fn labels_are_length_capped() {
+        let long = format!("HTTP/1.1 200 OK\r\nSERVER: {}\r\n", "x".repeat(500));
+        assert_eq!(parse_label(&long).chars().count(), MAX_LABEL_CHARS);
     }
 }
