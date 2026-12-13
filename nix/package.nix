@@ -19,7 +19,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "levelup";
-  version = "0.1.0";
+  version = "0.2.0";
 
   # An explicit allow-list, not `../.`. target/ dwarfs the ~1 MB of source:
   # inside a flake git already hides it, but `pkgs.callPackage` against a plain
@@ -62,7 +62,7 @@ rustPlatform.buildRustPackage {
   # Deliberately absent:
   #   * git -- the two build.rs files shell out to it for GIT_COMMIT and fall
   #            back to "unknown" when it (or .git) is missing, which is always
-  #            the case here. `--version` therefore prints "0.1.0 (unknown)";
+  #            the case here. `--version` therefore prints "0.2.0 (unknown)";
   #            the store path is the real build identity.
 
   # No cargoBuildFlags: the root Cargo.toml is a virtual manifest with no
